@@ -1,0 +1,1 @@
+"""Hotel booking app, split into rooms, reservations, payments, and notifications."""

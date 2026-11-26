@@ -1,0 +1,194 @@
+openapi: 3.1.0
+info:
+  title: Hotel Booking API
+  version: 1.1.0
+servers:
+  - url: http://localhost:5080
+paths:
+  /openapi.yaml:
+    get:
+      operationId: getOpenApiDocument
+      summary: Download the OpenAPI contract
+      responses:
+        "200":
+          description: OpenAPI YAML document
+          content:
+            application/yaml:
+              schema:
+                type: string
+  /rooms/availability:
+    get:
+      operationId: searchRoomAvailability
+      summary: Find available rooms for a date range
+      parameters:
+        - in: query
+          name: checkIn
+          required: true
+          schema:
+            type: string
+            format: date
+        - in: query
+          name: checkOut
+          required: true
+          schema:
+            type: string
+            format: date
+      responses:
+        "200":
+          description: Available rooms for the requested dates
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RoomPage"
+        "400":
+          description: Missing or invalid dates
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /stats:
+    get:
+      operationId: readStats
+      summary: Read in-process request and cache counters
+      responses:
+        "200":
+          description: Current application counters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Stats"
+  /reservations:
+    post:
+      operationId: createReservation
+      summary: Book a room
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReservationRequest"
+      responses:
+        "201":
+          description: Reservation accepted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReservationCreated"
+        "400":
+          description: Invalid request or date range
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Room not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: Room is unavailable for those dates
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /reservations/{reservation_id}:
+    delete:
+      operationId: cancelReservation
+      summary: Cancel a reservation
+      parameters:
+        - in: path
+          name: reservation_id
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Reservation cancelled
+        "404":
+          description: Reservation not found or already cancelled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+components:
+  schemas:
+    Stats:
+      type: object
+      required: [searches, databaseQueries, cacheHits, cacheMisses]
+      properties:
+        searches:
+          type: integer
+          minimum: 0
+        databaseQueries:
+          type: integer
+          minimum: 0
+        cacheHits:
+          type: integer
+          minimum: 0
+        cacheMisses:
+          type: integer
+          minimum: 0
+    Room:
+      type: object
+      required: [number, type]
+      properties:
+        number:
+          type: string
+          example: R7
+        type:
+          type: string
+          example: Standard
+    RoomPage:
+      type: object
+      required: [rooms, limit, after, next_after]
+      properties:
+        rooms:
+          type: array
+          items:
+            $ref: "#/components/schemas/Room"
+        limit:
+          type: integer
+        after:
+          type: [string, "null"]
+        next_after:
+          type: [string, "null"]
+    Guest:
+      type: object
+      required: [name, email]
+      properties:
+        name:
+          type: string
+        email:
+          type: string
+    ReservationRequest:
+      type: object
+      required: [guest, room_number, check_in, check_out]
+      properties:
+        guest:
+          $ref: "#/components/schemas/Guest"
+        room_number:
+          type: string
+        check_in:
+          type: string
+          format: date
+        check_out:
+          type: string
+          format: date
+    ReservationCreated:
+      type: object
+      required: [reservation_id, status, notification_failed]
+      properties:
+        reservation_id:
+          type: string
+        status:
+          type: string
+          enum: [Confirmed]
+        notification_failed:
+          type: boolean
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string

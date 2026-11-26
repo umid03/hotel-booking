@@ -1,0 +1,9 @@
+{
+  "guest": {
+    "name": "Omar",
+    "email": "omar@example.com"
+  },
+  "room_number": "R7",
+  "check_in": "2027-01-13",
+  "check_out": "2027-01-15"
+}
