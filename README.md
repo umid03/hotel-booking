@@ -3,6 +3,9 @@
 Python/Flask hotel booking API backed by PostgreSQL, with Redis caching for room
 availability searches. PostgreSQL is the source of truth for reservations and
 rejects overlapping confirmed bookings.
+Confirmation emails are handed to a bounded in-process queue so a slow sender
+does not hold the booking request open. A full queue can reject an email while
+the reservation itself still succeeds; inspect these outcomes through `/stats`.
 
 ## Run on Windows
 
@@ -36,7 +39,19 @@ To run the checks without starting the API:
 
 The availability search uses Redis cache-aside with a 30-second TTL and a
 version key. Booking requests always check PostgreSQL; they never trust cached
-availability.
+availability. Confirmation delivery defaults to one worker and queue capacity
+10. To reproduce the P10 measurements in PowerShell:
+
+```powershell
+$env:HOTEL_EMAIL_SECONDS = "1"
+$env:HOTEL_QUEUE_CAPACITY = "10"
+$env:HOTEL_WORKERS = "1"
+.\.venv\Scripts\python.exe main.py
+```
+
+`Ctrl+C` initiates graceful queue draining. The queue is in memory, so a crash
+can lose pending confirmations; see [ADR-004](docs/adr-004-notification-concurrency.md)
+and the [queue trace](docs/queue-trace.md).
 
 ## Demos
 

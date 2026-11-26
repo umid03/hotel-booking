@@ -3,13 +3,18 @@ import threading
 import time
 from contextlib import contextmanager
 from datetime import date
+from typing import Callable
 
 from flask import Flask
 from flask.testing import FlaskClient
 
 from hotel_booking.api import CountingReservationStore, Stats, create_app
 from hotel_booking.api_cache import AvailabilityCache
-from hotel_booking.notifications.internal import EmailNotificationSender
+from hotel_booking.notifications import Confirmation, NotificationCounts
+from hotel_booking.notifications.internal import (
+    EmailNotificationSender,
+    QueuedNotificationSender,
+)
 from hotel_booking.reservations import BookingService, DateRange, OverlapRejected, Reservation
 from hotel_booking.reservations.internal import InMemoryReservationStore
 from hotel_booking.rooms import Room
@@ -46,6 +51,7 @@ class InMemoryKeyValueStore:
 def new_app(
     store: InMemoryReservationStore | None = None,
     slow_step_seconds: float = 0,
+    notification_counts: Callable[[], NotificationCounts] | None = None,
 ) -> tuple[Flask, InMemoryReservationStore, Stats]:
     stats = Stats()
     store = store or InMemoryReservationStore()
@@ -60,7 +66,11 @@ def new_app(
         )
 
     cache = AvailabilityCache(InMemoryKeyValueStore())
-    return create_app([R7, R8], unit_of_work, stats, cache), store, stats
+    if notification_counts is None:
+        app = create_app([R7, R8], unit_of_work, stats, cache)
+    else:
+        app = create_app([R7, R8], unit_of_work, stats, cache, notification_counts)
+    return app, store, stats
 
 
 def new_client() -> tuple[FlaskClient, Stats]:
@@ -96,6 +106,13 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(200, openapi.status_code)
         self.assertIn("  /rooms/availability:", spec)
         self.assertNotIn("  /rooms:", spec)
+        for field in (
+            "notificationsAccepted",
+            "notificationsRejected",
+            "notificationsCompleted",
+            "notificationsQueued",
+        ):
+            self.assertIn(field, spec)
         openapi.close()
 
     def test_booking_returns_201_then_409_for_overlap(self) -> None:
@@ -158,11 +175,15 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(404, missing.status_code)
 
     def test_stats_count_searches_and_store_queries(self) -> None:
-        self.client.get(
+        app, _, _ = new_app(
+            notification_counts=lambda: NotificationCounts(0, 0, 0, 0)
+        )
+        client = app.test_client()
+        client.get(
             "/rooms/availability?checkIn=2026-11-12&checkOut=2026-11-14"
         )
 
-        response = self.client.get("/stats")
+        response = client.get("/stats")
 
         self.assertEqual(
             {
@@ -170,6 +191,10 @@ class ApiTests(unittest.TestCase):
                 "databaseQueries": 2,
                 "cacheHits": 0,
                 "cacheMisses": 1,
+                "notificationsAccepted": 0,
+                "notificationsRejected": 0,
+                "notificationsCompleted": 0,
+                "notificationsQueued": 0,
             },
             response.json,
         )
@@ -265,6 +290,64 @@ class ApiTests(unittest.TestCase):
 
         self.assertCountEqual([201, 409], statuses)
         self.assertEqual(1, store.count_confirmed(R7, stay))
+
+
+class QueueTests(unittest.TestCase):
+    def _confirmation(self, number: int) -> Confirmation:
+        return Confirmation(
+            f"R{number}",
+            f"guest{number}@example.com",
+            "R7",
+            date(2026, 12, 1),
+            date(2026, 12, 2),
+        )
+
+    def test_booking_does_not_wait_for_a_slow_confirmation(self) -> None:
+        slow = EmailNotificationSender(send_seconds=1)
+        notifications = QueuedNotificationSender(slow, capacity=10, workers=1)
+        self.addCleanup(notifications.close, False)
+
+        started = time.monotonic()
+        notifications.send_confirmation(self._confirmation(1))
+        handed_over = time.monotonic() - started
+
+        self.assertLess(handed_over, 0.1)
+        self.assertEqual(0, slow.sent)
+        self.assertEqual(1, notifications.counts().accepted)
+
+    def test_burst_larger_than_bound_is_refused_and_counted(self) -> None:
+        notifications = QueuedNotificationSender(
+            EmailNotificationSender(send_seconds=1),
+            capacity=10,
+            workers=1,
+        )
+        self.addCleanup(notifications.close, False)
+
+        for number in range(30):
+            notifications.send_confirmation(self._confirmation(number))
+
+        counts = notifications.counts()
+        in_flight = counts.accepted - counts.completed - counts.queued
+        self.assertEqual(30, counts.accepted + counts.rejected)
+        self.assertLessEqual(counts.queued, 10)
+        self.assertGreater(counts.rejected, 0)
+        self.assertGreaterEqual(in_flight, 0)
+        self.assertLessEqual(in_flight, 1)
+
+    def test_drained_shutdown_finishes_every_accepted_confirmation(self) -> None:
+        slow = EmailNotificationSender(send_seconds=0.02)
+        notifications = QueuedNotificationSender(slow, capacity=10, workers=1)
+        self.addCleanup(notifications.close, False)
+        for number in range(10):
+            notifications.send_confirmation(self._confirmation(number))
+
+        notifications.close(drain=True)
+
+        counts = notifications.counts()
+        self.assertEqual(10, counts.accepted)
+        self.assertEqual(10, counts.completed)
+        self.assertEqual(0, counts.queued)
+        self.assertEqual(10, slow.sent)
 
 
 if __name__ == "__main__":

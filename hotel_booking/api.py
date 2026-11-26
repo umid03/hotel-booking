@@ -9,6 +9,7 @@ from flask import Flask, jsonify, request, send_file
 from werkzeug.exceptions import BadRequest, UnsupportedMediaType
 
 from hotel_booking.api_cache import AvailabilityCache
+from hotel_booking.notifications import NotificationCounts
 from hotel_booking.reservations import (
     BookingService,
     DateRange,
@@ -86,6 +87,7 @@ def create_app(
     unit_of_work: Callable[[], ContextManager[BookingService]],
     stats: Stats | None = None,
     cache: AvailabilityCache | None = None,
+    notification_counts: Callable[[], NotificationCounts] | None = None,
 ) -> Flask:
     app = Flask(__name__)
     stats = stats or Stats()
@@ -97,7 +99,16 @@ def create_app(
 
     @app.get("/stats")
     def read_stats():
-        return jsonify(stats.as_dict())
+        body = stats.as_dict()
+        if notification_counts is not None:
+            counts = notification_counts()
+            body.update(
+                notificationsAccepted=counts.accepted,
+                notificationsRejected=counts.rejected,
+                notificationsCompleted=counts.completed,
+                notificationsQueued=counts.queued,
+            )
+        return jsonify(body)
 
     @app.get("/rooms/availability")
     def search_rooms():

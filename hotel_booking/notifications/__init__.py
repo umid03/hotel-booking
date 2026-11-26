@@ -1,4 +1,4 @@
-"""Notifications: telling guests what happened. Public contract: Confirmation and NotificationSender."""
+"""Notifications: confirmations and the public sender/count contracts."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -18,3 +18,13 @@ class Confirmation:
 
 class NotificationSender(Protocol):
     def send_confirmation(self, confirmation: Confirmation) -> None: ...
+
+
+@dataclass(frozen=True)
+class NotificationCounts:
+    """Accepted, refused, completed, and still-queued confirmations."""
+
+    accepted: int
+    rejected: int
+    completed: int
+    queued: int

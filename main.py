@@ -14,7 +14,10 @@ import time
 from contextlib import contextmanager
 from datetime import date
 
-from hotel_booking.notifications.internal import EmailNotificationSender
+from hotel_booking.notifications.internal import (
+    EmailNotificationSender,
+    QueuedNotificationSender,
+)
 from hotel_booking.reservations import BookingResult, BookingService, DateRange, Guest
 from hotel_booking.reservations.internal import InMemoryReservationStore
 from hotel_booking.rooms import Room
@@ -97,6 +100,9 @@ def run_web() -> None:
     stats = Stats()
     slow_step_seconds = float(os.environ.get("HOTEL_SLOW_STEP", "0"))
     port = int(os.environ.get("HOTEL_PORT", "5080"))
+    email = EmailNotificationSender(
+        send_seconds=float(os.environ.get("HOTEL_EMAIL_SECONDS", "0")),
+    )
 
     @contextmanager
     def unit_of_work():
@@ -109,20 +115,30 @@ def run_web() -> None:
             yield BookingService(
                 rooms,
                 store,
-                EmailNotificationSender(),
+                notifications,
                 slow_step_seconds=slow_step_seconds,
             )
 
     redis = Redis(host="localhost", port=6379, decode_responses=True)
     redis.ping()
     cache = AvailabilityCache(RedisKeyValueStore(redis))
-    print(f"Serving at http://localhost:{port}", flush=True)
-    create_app(rooms, unit_of_work, stats, cache).run(
-        host="127.0.0.1",
-        port=port,
-        debug=False,
-        threaded=True,
+    notifications = QueuedNotificationSender(
+        email,
+        capacity=int(os.environ.get("HOTEL_QUEUE_CAPACITY", "10")),
+        workers=int(os.environ.get("HOTEL_WORKERS", "1")),
     )
+    print(f"Serving at http://localhost:{port}", flush=True)
+    try:
+        create_app(rooms, unit_of_work, stats, cache, notifications.counts).run(
+            host="127.0.0.1",
+            port=port,
+            debug=False,
+            threaded=True,
+        )
+    finally:
+        print("Draining the notification queue...", flush=True)
+        notifications.close(drain=True)
+        print(f"Notification worker stopped. {notifications.counts()}", flush=True)
 
 
 if __name__ == "__main__":

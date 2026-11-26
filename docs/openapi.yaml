@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Hotel Booking API
-  version: 1.1.0
+  version: 1.2.0
 servers:
   - url: http://localhost:5080
 paths:
@@ -49,7 +49,7 @@ paths:
   /stats:
     get:
       operationId: readStats
-      summary: Read in-process request and cache counters
+      summary: Read in-process request, cache, and notification counters
       responses:
         "200":
           description: Current application counters
@@ -115,7 +115,15 @@ components:
   schemas:
     Stats:
       type: object
-      required: [searches, databaseQueries, cacheHits, cacheMisses]
+      required:
+        - searches
+        - databaseQueries
+        - cacheHits
+        - cacheMisses
+        - notificationsAccepted
+        - notificationsRejected
+        - notificationsCompleted
+        - notificationsQueued
       properties:
         searches:
           type: integer
@@ -129,6 +137,22 @@ components:
         cacheMisses:
           type: integer
           minimum: 0
+        notificationsAccepted:
+          type: integer
+          minimum: 0
+          description: Confirmation emails accepted by the queue.
+        notificationsRejected:
+          type: integer
+          minimum: 0
+          description: Confirmation emails refused by the full or stopped queue; booking still succeeds.
+        notificationsCompleted:
+          type: integer
+          minimum: 0
+          description: Confirmation emails successfully sent by a worker.
+        notificationsQueued:
+          type: integer
+          minimum: 0
+          description: Confirmations waiting in the queue, excluding in-flight work.
     Room:
       type: object
       required: [number, type]

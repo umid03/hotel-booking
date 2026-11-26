@@ -239,3 +239,44 @@ ma'lumotni tekshiradi, chunki qidiruv keshida eskirgan javob bo'lishi mumkin.
 - Batafsil oqim: `docs/interleaving.md`; qaror: `docs/adr-003-booking-concurrency.md`.
 - `docs/l05-notes.md` mavjud emas; tanlov sahifa tavsiyasi va o'z o'lchovlarim
   asosida qilindi.
+
+# P10 design notes
+
+## Concurrency yondashuvi
+
+- **Actor model:** navbatdan xabar oladigan worker actorga o'xshaydi, lekin
+  bitta jarayonli ilovaga to'liq actor runtime kerak emas.
+- **Reactive streams:** hodisalarni operatorlar va subscriberlar orqali
+  o'tkazishga mos; bitta tasdiq xabarini topshirish uchun stream abstraksiyasi
+  ortiqcha.
+- **Fork-join:** parallel kichik ishlardan natija kerak bo'lganda foydali.
+  Email yuborish bron javobini kutdirishi yoki unga natija qaytarishi shart emas.
+- **Structured concurrency:** vazifa umrini boshqarish va bekor qilish
+  muhim. Bu yechim standart worker threadlardan foydalanadi va `main.py` dagi
+  `finally` orqali qabul qilingan ishlarni drain qiladi.
+- **Software transactional memory:** PostgreSQL yozuvi va emailni atomik
+  qilolmaydi. Bronlarning ishonchli manbai PostgreSQL bo'lib qoladi.
+
+Men bounded queue'ni tanladim: u tez qaytadi, xotiradagi navbatni cheklaydi va
+qaysi email ishi rad etilganini hisoblaydi. Standart sig'im 10, workerlar soni
+1. 30 ta request'li burst 1.7 soniyada qaytdi; 18 email ishi rad etildi.
+Capacity `10000` shu burstni qabul qildi, ammo worker yuborib bo'lguncha navbat
+o'sishini yashirdi. Cheklovlari: navbat xotirada, process crash'da tugallanmagan
+xabarlar yo'qolishi mumkin; `reserve()` esa DB transaction commit'dan oldin
+xabarni queue'ga topshiradi. Bardoshli yechim P17 transactional outbox.
+O'lchovlar `docs/queue-trace.md` da, qaror `docs/adr-004-notification-concurrency.md` da.
+
+## Tekshiruv va o'lchovlar
+
+- Sinxron email bilan 30 ta ketma-ket bron 32.3 soniya oldi; eng sekin
+  so'rov 1.12 soniya bo'ldi.
+- Queue bilan bitta bron 201 qaytardi va 90.299 ms oldi; email request
+  qaytgandan keyin tugadi.
+- Capacity `10000` bilan 30 bron 1.7 soniyada qaytdi. Keyin
+  `accepted=30`, `completed=30`, `queued=0` bo'ldi.
+- Capacity `10` bilan ham 30 bron 1.7 soniyada qaytdi. 18 notification rad
+  etildi, 12 qabul qilindi; 12 soniyadan keyin hammasi yakunlandi.
+- Graceful server shutdown qabul qilingan ishlarni drain qildi; qolgan
+  yo'qotish chegarasi queue trace'da qayd etildi.
+- `python -m unittest -v`: 21 test o'tdi; `lint-imports`: 3 kept, 0 broken.
+- `python main.py --race`: `Only one guest has R7.`
