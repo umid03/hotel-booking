@@ -69,3 +69,35 @@ reservation: stop only the app process, run
 `.\.venv\Scripts\python.exe main.py` again, then repeat the search from step 1.
 The response should still omit R7. PostgreSQL's named volume is not removed by
 an app restart.
+
+## P11 idempotency check
+
+`db/init.sql` creates `idempotency_keys` for a new database. If the named volume
+already existed before P11, apply the additive table migration without deleting
+the volume or its reservations:
+
+```powershell
+docker compose exec -T db psql -U hotel_booking -d hotel_booking -v ON_ERROR_STOP=1 -c "CREATE TABLE IF NOT EXISTS idempotency_keys (key TEXT PRIMARY KEY, request_hash TEXT NOT NULL, reservation_id TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+```
+
+In PowerShell, use a unique key and a date range not used by other tests:
+
+```powershell
+$key = "p11-check-$([guid]::NewGuid().ToString('N'))"
+$body = '{"guest":{"name":"P11 Maya","email":"p11-maya@example.com"},"room_number":"R7","check_in":"2099-12-01","check_out":"2099-12-03"}'
+$differentBody = '{"guest":{"name":"P11 Maya","email":"p11-maya@example.com"},"room_number":"R8","check_in":"2099-12-01","check_out":"2099-12-03"}'
+curl.exe -s -i -X POST "http://localhost:5080/reservations" -H "Content-Type: application/json" -H "Idempotency-Key: $key" --data-raw $body
+curl.exe -s -i -X POST "http://localhost:5080/reservations" -H "Content-Type: application/json" -H "Idempotency-Key: $key" --data-raw $body
+curl.exe -s -i -X POST "http://localhost:5080/reservations" -H "Content-Type: application/json" -H "Idempotency-Key: $key" --data-raw $differentBody
+curl.exe -s -i -X POST "http://localhost:5080/reservations" -H "Content-Type: application/json" --data-raw $body
+docker compose exec -T db psql -U hotel_booking -d hotel_booking -c "SELECT key, reservation_id FROM idempotency_keys WHERE key = '$key';"
+```
+
+Expected: the first two requests return the same 201 body and reservation ID;
+the third returns 422 `IdempotencyKeyReused`; the fourth, without a key,
+preserves the P10 behavior and returns 409. The query returns one key row.
+After recording the result, remove only this test's rows:
+
+```powershell
+docker compose exec -T db psql -U hotel_booking -d hotel_booking -v ON_ERROR_STOP=1 -c "DELETE FROM reservations WHERE id = (SELECT reservation_id FROM idempotency_keys WHERE key = '$key'); DELETE FROM idempotency_keys WHERE key = '$key';"
+```

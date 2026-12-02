@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import threading
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from typing import Callable, ContextManager
 
-from flask import Flask, jsonify, request, send_file
+from flask import Flask, Response, jsonify, request, send_file
 from werkzeug.exceptions import BadRequest, UnsupportedMediaType
 
 from hotel_booking.api_cache import AvailabilityCache
@@ -14,10 +17,17 @@ from hotel_booking.reservations import (
     BookingService,
     DateRange,
     Guest,
+    IdempotencyStore,
     Reservation,
     ReservationStore,
 )
 from hotel_booking.rooms import Room
+
+
+@dataclass(frozen=True)
+class RequestServices:
+    booking: BookingService
+    idempotency: IdempotencyStore
 
 
 class Stats:
@@ -82,9 +92,41 @@ def _parse_stay(check_in: object, check_out: object) -> DateRange | None:
     return stay if stay.is_valid() else None
 
 
+def _booking_request_hash(guest: Guest, room: Room, stay: DateRange) -> str:
+    values = (
+        guest.name,
+        guest.email,
+        room.number,
+        stay.check_in.isoformat(),
+        stay.check_out.isoformat(),
+    )
+    canonical = json.dumps(values, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.md5(canonical, usedforsecurity=False).hexdigest()
+
+
+def _reservation_response(reservation_id: str, notification_failed: bool) -> Response:
+    return jsonify(
+        reservation_id=reservation_id,
+        status="Confirmed",
+        notification_failed=notification_failed,
+    )
+
+
+def _idempotency_key_reused_response() -> Response:
+    response = jsonify(
+        type="about:blank",
+        title="IdempotencyKeyReused",
+        status=422,
+        detail="This Idempotency-Key was already used for a different request.",
+    )
+    response.status_code = 422
+    response.mimetype = "application/problem+json"
+    return response
+
+
 def create_app(
     rooms: list[Room],
-    unit_of_work: Callable[[], ContextManager[BookingService]],
+    unit_of_work: Callable[[], ContextManager[RequestServices]],
     stats: Stats | None = None,
     cache: AvailabilityCache | None = None,
     notification_counts: Callable[[], NotificationCounts] | None = None,
@@ -140,8 +182,8 @@ def create_app(
         if cached_rooms is None:
             if search_cache is not None:
                 stats.add("cacheMisses")
-            with unit_of_work() as service:
-                available = service.find_free_rooms(stay)
+            with unit_of_work() as services:
+                available = services.booking.find_free_rooms(stay)
             available.sort(key=lambda room: room.number)
             if search_cache is not None:
                 search_cache.set(
@@ -195,28 +237,69 @@ def create_app(
             return jsonify(error="Room not found."), 404
 
         guest = Guest(guest_data["name"].strip(), guest_data["email"].strip())
-        with unit_of_work() as service:
-            result = service.reserve(guest, room, stay)
-        if result.outcome == "Unavailable":
-            return jsonify(error="Room is unavailable for those dates."), 409
-        if result.outcome == "InvalidDates":
-            return jsonify(error="check_out must be after check_in."), 400
-        if cache is not None:
+        key_header = request.headers.get("Idempotency-Key")
+        key = key_header.strip() if key_header is not None else None
+        if key is not None and not key:
+            return jsonify(error="Idempotency-Key must not be empty."), 400
+
+        request_hash = _booking_request_hash(guest, room, stay)
+        new_booking = False
+        with unit_of_work() as services:
+            if key is not None:
+                claim = services.idempotency.claim(key, request_hash)
+                if not claim.claimed:
+                    if claim.stored_hash != request_hash:
+                        return _idempotency_key_reused_response()
+                    if claim.stored_reservation_id is None:
+                        raise RuntimeError("The claimed idempotency key has no reservation.")
+                    response = _reservation_response(claim.stored_reservation_id, False)
+                else:
+                    finalized = False
+                    try:
+                        result = services.booking.reserve(guest, room, stay)
+                        if result.outcome == "Accepted":
+                            if result.reservation_id is None:
+                                raise RuntimeError("Accepted booking has no reservation ID.")
+                            services.idempotency.complete(key, result.reservation_id)
+                            finalized = True
+                            new_booking = True
+                            response = _reservation_response(
+                                result.reservation_id,
+                                result.notification_failed,
+                            )
+                        else:
+                            finalized = True
+                            services.idempotency.release(key)
+                            if result.outcome == "Unavailable":
+                                return jsonify(error="Room is unavailable for those dates."), 409
+                            return jsonify(error="check_out must be after check_in."), 400
+                    finally:
+                        if not finalized:
+                            services.idempotency.release(key)
+            else:
+                result = services.booking.reserve(guest, room, stay)
+                if result.outcome == "Unavailable":
+                    return jsonify(error="Room is unavailable for those dates."), 409
+                if result.outcome == "InvalidDates":
+                    return jsonify(error="check_out must be after check_in."), 400
+                if result.reservation_id is None:
+                    raise RuntimeError("Accepted booking has no reservation ID.")
+                new_booking = True
+                response = _reservation_response(
+                    result.reservation_id,
+                    result.notification_failed,
+                )
+
+        if new_booking and cache is not None:
             cache.invalidate()
 
-        return (
-            jsonify(
-                reservation_id=result.reservation_id,
-                status="Confirmed",
-                notification_failed=result.notification_failed,
-            ),
-            201,
-        )
+        response.status_code = 201
+        return response
 
     @app.delete("/reservations/<reservation_id>")
     def cancel_reservation(reservation_id: str):
-        with unit_of_work() as service:
-            cancelled = service.cancel(reservation_id)
+        with unit_of_work() as services:
+            cancelled = services.booking.cancel(reservation_id)
         if not cancelled:
             return jsonify(error="Reservation not found or already cancelled."), 404
         if cache is not None:

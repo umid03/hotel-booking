@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from threading import Lock
+from threading import Condition, Lock
 from typing import TYPE_CHECKING, Generator
 
 from hotel_booking.reservations.booking import OverlapRejected
 from hotel_booking.reservations.domain import DateRange, Guest, Reservation, ReservationStatus
+from hotel_booking.reservations.idempotency import KeyClaim
 from hotel_booking.rooms import Room
 
 if TYPE_CHECKING:
@@ -17,6 +18,87 @@ def _connect(database_url: str) -> psycopg.Connection:
     from psycopg.rows import dict_row
 
     return psycopg.connect(database_url, row_factory=dict_row)
+
+
+class InMemoryIdempotencyStore:
+    def __init__(self) -> None:
+        self._keys: dict[str, tuple[str, str | None]] = {}
+        self._condition = Condition()
+
+    def claim(self, key: str, request_hash: str) -> KeyClaim:
+        with self._condition:
+            while key in self._keys:
+                stored_hash, reservation_id = self._keys[key]
+                if stored_hash != request_hash:
+                    return KeyClaim(False, stored_hash, reservation_id)
+                if reservation_id is not None:
+                    return KeyClaim(False, stored_hash, reservation_id)
+                self._condition.wait()
+            self._keys[key] = (request_hash, None)
+            return KeyClaim(True)
+
+    def complete(self, key: str, reservation_id: str) -> None:
+        with self._condition:
+            request_hash, _ = self._keys[key]
+            self._keys[key] = (request_hash, reservation_id)
+            self._condition.notify_all()
+
+    def release(self, key: str) -> None:
+        with self._condition:
+            self._keys.pop(key, None)
+            self._condition.notify_all()
+
+
+class PostgresIdempotencyStore:
+    def __init__(self, connection: psycopg.Connection) -> None:
+        self._connection = connection
+
+    def claim(self, key: str, request_hash: str) -> KeyClaim:
+        import psycopg
+
+        try:
+            with self._connection.transaction():
+                self._connection.execute(
+                    """
+                    INSERT INTO idempotency_keys (key, request_hash)
+                    VALUES (%s, %s)
+                    """,
+                    (key, request_hash),
+                )
+        except psycopg.errors.UniqueViolation as error:
+            if error.sqlstate != "23505":
+                raise
+            row = self._connection.execute(
+                """
+                SELECT request_hash, reservation_id
+                FROM idempotency_keys
+                WHERE key = %s
+                """,
+                (key,),
+            ).fetchone()
+            if row is None:
+                raise RuntimeError("The conflicting idempotency key was not visible.") from error
+            return KeyClaim(False, row["request_hash"], row["reservation_id"])
+        return KeyClaim(True)
+
+    def complete(self, key: str, reservation_id: str) -> None:
+        row = self._connection.execute(
+            """
+            UPDATE idempotency_keys
+            SET reservation_id = %s
+            WHERE key = %s
+            RETURNING key
+            """,
+            (reservation_id, key),
+        ).fetchone()
+        if row is None:
+            raise RuntimeError("Cannot complete an idempotency key that was not claimed.")
+
+    def release(self, key: str) -> None:
+        self._connection.execute(
+            "DELETE FROM idempotency_keys WHERE key = %s",
+            (key,),
+        )
 
 
 class InMemoryReservationStore:

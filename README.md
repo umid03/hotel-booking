@@ -37,6 +37,11 @@ To run the checks without starting the API:
 - `GET /stats`
 - `GET /openapi.yaml`
 
+`POST /reservations` accepts an optional `Idempotency-Key` header. Reuse the
+same key with the same request after a timeout to receive the original booking;
+using that key for a different request returns `422`. Keys are stored with
+reservations in PostgreSQL and are not automatically expired yet.
+
 The availability search uses Redis cache-aside with a 30-second TTL and a
 version key. Booking requests always check PostgreSQL; they never trust cached
 availability. Confirmation delivery defaults to one worker and queue capacity

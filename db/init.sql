@@ -57,3 +57,10 @@ SELECT setval(
 
 CREATE INDEX IF NOT EXISTS reservations_room_dates_status_idx
     ON reservations (room_number, status, check_in, check_out);
+
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+    key TEXT PRIMARY KEY,
+    request_hash TEXT NOT NULL,
+    reservation_id TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);

@@ -8,15 +8,19 @@ from typing import Callable
 from flask import Flask
 from flask.testing import FlaskClient
 
-from hotel_booking.api import CountingReservationStore, Stats, create_app
+from hotel_booking.api import CountingReservationStore, RequestServices, Stats, create_app
 from hotel_booking.api_cache import AvailabilityCache
+from hotel_booking.api_retry import with_backoff
 from hotel_booking.notifications import Confirmation, NotificationCounts
 from hotel_booking.notifications.internal import (
     EmailNotificationSender,
     QueuedNotificationSender,
 )
 from hotel_booking.reservations import BookingService, DateRange, OverlapRejected, Reservation
-from hotel_booking.reservations.internal import InMemoryReservationStore
+from hotel_booking.reservations.internal import (
+    InMemoryIdempotencyStore,
+    InMemoryReservationStore,
+)
 from hotel_booking.rooms import Room
 
 R7 = Room("R7", "Standard")
@@ -55,14 +59,18 @@ def new_app(
 ) -> tuple[Flask, InMemoryReservationStore, Stats]:
     stats = Stats()
     store = store or InMemoryReservationStore()
+    idempotency = InMemoryIdempotencyStore()
 
     @contextmanager
     def unit_of_work():
-        yield BookingService(
-            [R7, R8],
-            CountingReservationStore(store, stats),
-            EmailNotificationSender(),
-            slow_step_seconds=slow_step_seconds,
+        yield RequestServices(
+            booking=BookingService(
+                [R7, R8],
+                CountingReservationStore(store, stats),
+                EmailNotificationSender(),
+                slow_step_seconds=slow_step_seconds,
+            ),
+            idempotency=idempotency,
         )
 
     cache = AvailabilityCache(InMemoryKeyValueStore())
@@ -106,6 +114,9 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(200, openapi.status_code)
         self.assertIn("  /rooms/availability:", spec)
         self.assertNotIn("  /rooms:", spec)
+        self.assertIn("version: 1.3.0", spec)
+        self.assertIn("name: Idempotency-Key", spec)
+        self.assertIn('"422":', spec)
         for field in (
             "notificationsAccepted",
             "notificationsRejected",
@@ -290,6 +301,189 @@ class ApiTests(unittest.TestCase):
 
         self.assertCountEqual([201, 409], statuses)
         self.assertEqual(1, store.count_confirmed(R7, stay))
+
+
+MAYA_R7 = {
+    "guest": {"name": "Maya", "email": "maya@example.com"},
+    "room_number": "R7",
+    "check_in": "2026-11-12",
+    "check_out": "2026-11-14",
+}
+
+
+class SafeRetryTests(unittest.TestCase):
+    def test_the_same_key_twice_makes_one_booking_and_returns_the_same_id(self) -> None:
+        app, store, _ = new_app()
+        client = app.test_client()
+
+        first = client.post(
+            "/reservations",
+            json=MAYA_R7,
+            headers={"Idempotency-Key": "k-7f3a"},
+        )
+        retry = client.post(
+            "/reservations",
+            json=MAYA_R7,
+            headers={"Idempotency-Key": "k-7f3a"},
+        )
+
+        self.assertEqual(201, first.status_code)
+        self.assertEqual(201, retry.status_code)
+        self.assertEqual(first.data, retry.data)
+        self.assertEqual(1, store.count(), "the retry did not book again")
+
+    def test_same_key_with_a_different_request_returns_422(self) -> None:
+        app, store, _ = new_app()
+        client = app.test_client()
+
+        first = client.post(
+            "/reservations",
+            json=MAYA_R7,
+            headers={"Idempotency-Key": "k-7f3a"},
+        )
+        different_request = {**MAYA_R7, "room_number": "R8"}
+        retry = client.post(
+            "/reservations",
+            json=different_request,
+            headers={"Idempotency-Key": "k-7f3a"},
+        )
+
+        self.assertEqual(201, first.status_code)
+        self.assertEqual(422, retry.status_code)
+        self.assertEqual("IdempotencyKeyReused", retry.json["title"])
+        self.assertEqual("application/problem+json", retry.mimetype)
+        self.assertEqual(1, store.count())
+
+    def test_different_keys_make_distinct_bookings(self) -> None:
+        app, store, _ = new_app()
+        client = app.test_client()
+
+        first = client.post(
+            "/reservations",
+            json=MAYA_R7,
+            headers={"Idempotency-Key": "k-one"},
+        )
+        second = client.post(
+            "/reservations",
+            json={**MAYA_R7, "room_number": "R8"},
+            headers={"Idempotency-Key": "k-two"},
+        )
+
+        self.assertEqual(201, first.status_code)
+        self.assertEqual(201, second.status_code)
+        self.assertEqual(2, store.count())
+
+    def test_concurrent_retries_with_the_same_key_make_one_booking(self) -> None:
+        app, store, _ = new_app(slow_step_seconds=0.05)
+        barrier = threading.Barrier(2)
+        responses: list[tuple[int, bytes]] = []
+
+        def book() -> None:
+            with app.test_client() as client:
+                barrier.wait()
+                response = client.post(
+                    "/reservations",
+                    json=MAYA_R7,
+                    headers={"Idempotency-Key": "k-concurrent"},
+                )
+                responses.append((response.status_code, response.data))
+
+        first = threading.Thread(target=book)
+        second = threading.Thread(target=book)
+        first.start()
+        second.start()
+        first.join()
+        second.join()
+
+        self.assertEqual([201, 201], sorted(status for status, _ in responses))
+        self.assertEqual(responses[0][1], responses[1][1])
+        self.assertEqual(1, store.count())
+
+    def test_a_rejected_booking_releases_its_key_for_a_later_attempt(self) -> None:
+        app, store, _ = new_app()
+        client = app.test_client()
+        existing = client.post("/reservations", json=MAYA_R7)
+
+        rejected = client.post(
+            "/reservations",
+            json=MAYA_R7,
+            headers={"Idempotency-Key": "k-retry-after-release"},
+        )
+        client.delete(f"/reservations/{existing.json['reservation_id']}")
+        accepted = client.post(
+            "/reservations",
+            json=MAYA_R7,
+            headers={"Idempotency-Key": "k-retry-after-release"},
+        )
+
+        self.assertEqual(201, existing.status_code)
+        self.assertEqual(409, rejected.status_code)
+        self.assertEqual(201, accepted.status_code)
+        self.assertEqual(2, store.count())
+
+    def test_retry_helper_respects_deadline_and_does_not_retry_permanent_errors(self) -> None:
+        attempts = 0
+        slept = 0
+        clock = 0
+        attempt_ms = 0
+
+        def operation() -> str:
+            nonlocal attempts, clock
+            attempts += 1
+            clock += attempt_ms
+            raise TimeoutError("the server never answered")
+
+        def sleep(milliseconds: int) -> None:
+            nonlocal slept, clock
+            slept += milliseconds
+            clock += milliseconds
+
+        with self.assertRaises(TimeoutError) as failure:
+            with_backoff(
+                operation,
+                deadline_ms=1000,
+                wait=lambda ceiling: ceiling,
+                sleep=sleep,
+                now=lambda: clock,
+            )
+
+        self.assertEqual("the server never answered", str(failure.exception))
+        self.assertEqual(4, attempts)
+        self.assertEqual(700, slept)
+
+        attempts, slept, clock, attempt_ms = 0, 0, 0, 300
+        with self.assertRaises(TimeoutError):
+            with_backoff(
+                operation,
+                deadline_ms=1000,
+                wait=lambda ceiling: ceiling,
+                sleep=sleep,
+                now=lambda: clock,
+            )
+        self.assertEqual(3, attempts)
+        self.assertEqual(300, slept)
+
+        def permanent_error() -> None:
+            raise ValueError("do not retry a bad request")
+
+        with self.assertRaisesRegex(ValueError, "do not retry"):
+            with_backoff(permanent_error, deadline_ms=1000, now=lambda: clock)
+
+        attempts, clock = 0, 0
+
+        def oversleep(milliseconds: int) -> None:
+            nonlocal clock
+            clock += 1000
+
+        with self.assertRaises(TimeoutError):
+            with_backoff(
+                operation,
+                deadline_ms=1000,
+                wait=lambda ceiling: 100,
+                sleep=oversleep,
+                now=lambda: clock,
+            )
+        self.assertEqual(1, attempts, "do not start another attempt after an overslept deadline")
 
 
 class QueueTests(unittest.TestCase):

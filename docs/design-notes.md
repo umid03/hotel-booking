@@ -280,3 +280,30 @@ O'lchovlar `docs/queue-trace.md` da, qaror `docs/adr-004-notification-concurrenc
   yo'qotish chegarasi queue trace'da qayd etildi.
 - `python -m unittest -v`: 21 test o'tdi; `lint-imports`: 3 kept, 0 broken.
 - `python main.py --race`: `Only one guest has R7.`
+
+# P11 design notes
+
+- Red test: bir xil `Idempotency-Key` bilan ikkita bir xil POST yuborilganda,
+  ikkalasi ham 201 va aynan bir xil javob tanasini qaytarishi, omborda esa
+  bitta bron qolishi kerak. Hozirgi API kalitni hisobga olmaydi; ikkinchi POST
+  409 qaytaradi, chunki xona birinchi so'rovda band bo'lgan.
+- Flask va psycopg arxitekturasiga moslashtirildi: `RequestServices` bron
+  servisi va idempotency omborini bir request-scoped unit of work orqali beradi.
+  PostgreSQL kalit INSERT'i savepoint ichida bajariladi; kalit va bron bir
+  connection/transaction'da yoziladi. READ COMMITTED takror INSERT'dan keyingi
+  SELECT yangi commit qilingan kalitni ko'rishini ta'minlaydi; P09 exclusion
+  constraint'i ustma-ust bronlar uchun yakuniy himoya bo'lib qoladi.
+- Bir xil kalit/body oldingi reservation ID bilan aynan bir xil 201 JSON
+  javobini qaytaradi; boshqa body 422, bron rad etilsa kalit bo'shatiladi.
+  Sarlavhasiz so'rov P10 dagi kabi ishlaydi. `with_backoff` timeout/connection
+  xatolarida jitter va deadline bilan qayta urinadi; doimiy xatolar qayta
+  urinilmaydi.
+- Sinovlar: avvalgi 21 ga P11 uchun 6 ta API/retry testi qo'shildi; jami 27
+  test o'tdi. `lint-imports`: 3 kept, 0 broken. `py_compile` muvaffaqiyatli.
+- PostgreSQL/HTTP tekshiruvi: takror POST bir xil 201 va body qaytardi; boshqa
+  body 422, kalitsiz ustma-ust bron 409 qaytardi. Parallel bir xil-key
+  so'rovlari ham bitta reservation ID oldi. Sinovdan keyin faqat shu ikki
+  vaqtinchalik reservation/key jufti o'chirildi; avval mavjud bo'lgan bron
+  bazada qoldi.
+- `idempotency_keys` dagi yozuvlar avtomatik eskirmaydi va cleanup job mavjud emas;
+  ADR-005 bu cheklovni ochiq qayd etadi.

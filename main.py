@@ -85,9 +85,12 @@ def run_web() -> None:
     import psycopg
     from psycopg.rows import dict_row
 
-    from hotel_booking.api import CountingReservationStore, Stats, create_app
+    from hotel_booking.api import CountingReservationStore, RequestServices, Stats, create_app
     from hotel_booking.api_cache import AvailabilityCache, RedisKeyValueStore
-    from hotel_booking.reservations.internal import PostgresReservationStore
+    from hotel_booking.reservations.internal import (
+        PostgresIdempotencyStore,
+        PostgresReservationStore,
+    )
     from hotel_booking.rooms.internal import PostgresRoomCatalog
     from redis import Redis
 
@@ -107,16 +110,19 @@ def run_web() -> None:
     @contextmanager
     def unit_of_work():
         with psycopg.connect(database_url, row_factory=dict_row) as connection:
-            connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            connection.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             store = CountingReservationStore(
                 PostgresReservationStore(database_url, connection),
                 stats,
             )
-            yield BookingService(
-                rooms,
-                store,
-                notifications,
-                slow_step_seconds=slow_step_seconds,
+            yield RequestServices(
+                booking=BookingService(
+                    rooms,
+                    store,
+                    notifications,
+                    slow_step_seconds=slow_step_seconds,
+                ),
+                idempotency=PostgresIdempotencyStore(connection),
             )
 
     redis = Redis(host="localhost", port=6379, decode_responses=True)

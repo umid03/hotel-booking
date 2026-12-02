@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Hotel Booking API
-  version: 1.2.0
+  version: 1.3.0
 servers:
   - url: http://localhost:5080
 paths:
@@ -61,6 +61,18 @@ paths:
     post:
       operationId: createReservation
       summary: Book a room
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema:
+            type: string
+            minLength: 1
+          example: k-7f3a
+          description: >
+            Reuse the same key and request body when retrying a booking. A matching
+            request returns the original reservation; reusing the key with a
+            different request returns 422.
       requestBody:
         required: true
         content:
@@ -92,6 +104,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "422":
+          description: Idempotency-Key was reused for a different request
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
   /reservations/{reservation_id}:
     delete:
       operationId: cancelReservation
@@ -215,4 +233,19 @@ components:
       required: [error]
       properties:
         error:
+          type: string
+    Problem:
+      type: object
+      required: [type, title, status, detail]
+      properties:
+        type:
+          type: string
+          example: about:blank
+        title:
+          type: string
+          example: IdempotencyKeyReused
+        status:
+          type: integer
+          enum: [422]
+        detail:
           type: string
