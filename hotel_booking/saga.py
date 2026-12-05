@@ -54,3 +54,14 @@ class PostgresSagaLog:
             """,
             (reservation_id, state.value),
         )
+
+    def unfinished(self) -> list[str]:
+        rows = self._connection.execute(
+            """
+            SELECT reservation_id
+            FROM saga_runs
+            WHERE state NOT IN ('done','compensated')
+            ORDER BY reservation_id
+            """
+        ).fetchall()
+        return [row["reservation_id"] for row in rows]

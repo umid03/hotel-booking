@@ -144,6 +144,22 @@ class InMemoryReservationStore:
         with self._lock:
             return sum(1 for row in self._rows if row.blocks(room, stay))
 
+    def confirm_reservation(self, reservation_id: str) -> bool:
+        with self._lock:
+            reservation = next((row for row in self._rows if row.id == reservation_id), None)
+            if reservation is None:
+                return False
+            reservation.confirm()
+            return True
+
+    def release_reservation(self, reservation_id: str) -> bool:
+        with self._lock:
+            reservation = next((row for row in self._rows if row.id == reservation_id), None)
+            if reservation is None or reservation.status is not ReservationStatus.PENDING:
+                return False
+            self._rows.remove(reservation)
+            return True
+
     def lock_special_request(self, reservation_id: str) -> tuple[str | None, dict] | None:
         with self._lock:
             if not any(row.id == reservation_id for row in self._rows):
@@ -298,6 +314,35 @@ class PostgresReservationStore:
                 )
                 row = cursor.fetchone()
         return row["total"]
+
+    def confirm_reservation(self, reservation_id: str) -> bool:
+        with self._using_connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    UPDATE reservations
+                    SET status='Confirmed'
+                    WHERE id=%s AND status='Pending'
+                    RETURNING id
+                    """,
+                    (reservation_id,),
+                )
+                row = cursor.fetchone()
+        return row is not None
+
+    def release_reservation(self, reservation_id: str) -> bool:
+        with self._using_connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    DELETE FROM reservations
+                    WHERE id=%s AND status='Pending'
+                    RETURNING id
+                    """,
+                    (reservation_id,),
+                )
+                row = cursor.fetchone()
+        return row is not None
 
     def lock_special_request(self, reservation_id: str) -> tuple[str | None, dict] | None:
         with self._using_connection() as connection:

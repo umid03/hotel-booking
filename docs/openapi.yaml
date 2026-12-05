@@ -351,9 +351,9 @@ components:
           example: about:blank
         title:
           type: string
-          enum: [IdempotencyKeyReused, DepositDeclined, NotBooked, NotFound, RoomWithdrawn, DepositUnconfirmed, BookingInProgress, VersionStale, EditClash, InvalidRequest]
+          enum: [IdempotencyKeyReused, DepositDeclined, DepositUnconfirmed, NotFound, RoomWithdrawn, BookingInProgress, VersionStale, EditClash, InvalidRequest]
         status:
           type: integer
-          enum: [422]
+          enum: [400, 402, 404, 409, 422, 503]
         detail:
           type: string

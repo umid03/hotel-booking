@@ -115,6 +115,17 @@ class PostgresPaymentService:
         try:
             with self._connection.cursor() as cursor:
                 cursor.execute(
+                    "SELECT status FROM charges WHERE charge_id=%s",
+                    (charge_id,),
+                )
+                existing = cursor.fetchone()
+                if existing is not None:
+                    if existing["status"] == "charged":
+                        return "charged"
+                    if existing["status"] == "refunded":
+                        return "declined"
+                    return "declined"
+                cursor.execute(
                     """
                     SELECT balance, closed
                     FROM accounts

@@ -7,7 +7,12 @@ from typing import Protocol
 
 from hotel_booking.notifications import Confirmation, NotificationSender
 from hotel_booking.payments import PaymentService, PaymentStatus
-from hotel_booking.reservations.domain import DateRange, Guest, Reservation
+from hotel_booking.reservations.domain import (
+    DateRange,
+    Guest,
+    Reservation,
+    ReservationStatus,
+)
 from hotel_booking.rooms import Room
 
 
@@ -28,6 +33,8 @@ class ReservationStore(Protocol):
     def lock_special_request(self, reservation_id: str) -> tuple[str | None, dict] | None: ...
     def write_special_request(self, reservation_id: str, text: str, version: dict) -> None: ...
     def keep_clash(self, reservation_id: str, rival_id: str, text: str) -> bool: ...
+    def confirm_reservation(self, reservation_id: str) -> bool: ...
+    def release_reservation(self, reservation_id: str) -> bool: ...
 
 
 @dataclass(frozen=True)
@@ -50,12 +57,18 @@ class BookingService:
         payments: PaymentService,
         notifications: NotificationSender,
         slow_step_seconds: float = 0,
+        frontdesk=None,
+        after_charge=None,
+        saga_log=None,
     ) -> None:
         self.rooms = rooms
         self.store = store
         self.payments = payments
         self.notifications = notifications
         self.slow_step_seconds = slow_step_seconds
+        self.frontdesk = frontdesk
+        self.after_charge = after_charge
+        self.saga_log = saga_log
 
     def find_free_rooms(self, stay: DateRange) -> list[Room]:
         return [room for room in self.rooms if not self.store.has_overlap(room, stay)]
@@ -68,23 +81,63 @@ class BookingService:
             return BookingResult("InvalidDates")
         if self.store.has_overlap(room, stay):
             return BookingResult("Unavailable")
+        if self.frontdesk is not None and not self.frontdesk.is_in_service(room):
+            return BookingResult("RoomWithdrawn")
 
         time.sleep(self.slow_step_seconds)  # 0 normally; the race demo makes this step slow
 
-        reservation = Reservation(self.store.next_reservation_id(), guest, room, stay)
-        deposit_status = self.payments.take_deposit(
-            reservation.id,
-            guest.email,
-            Decimal("120") * stay.nights(),
+        reservation = Reservation(
+            self.store.next_reservation_id(),
+            guest,
+            room,
+            stay,
+            ReservationStatus.PENDING,
         )
-        if deposit_status is PaymentStatus.DECLINED:
-            return BookingResult("DepositDeclined")
-        if deposit_status is PaymentStatus.UNAVAILABLE:
-            return BookingResult("PaymentUnavailable")
         try:
             self.store.save(reservation)
         except OverlapRejected:
             return BookingResult("Unavailable")
+
+        if self.saga_log is not None:
+            from hotel_booking.saga import SagaState
+            self.saga_log.move(reservation.id, SagaState.ROOM_RESERVED)
+
+        charge_status = getattr(
+            self.payments,
+            "charge",
+            lambda _charge_id, _reservation_id, _email, _amount: (
+                "charged"
+                if hasattr(self.payments, "take_deposit")
+                and self.payments.take_deposit(
+                    reservation.id,
+                    guest.email,
+                    Decimal("120") * stay.nights(),
+                )
+                is PaymentStatus.PAID
+                else "declined"
+            ),
+        )(f"c-{reservation.id}", reservation.id, guest.email, Decimal("120") * stay.nights())
+        if charge_status == "declined":
+            self.store.release_reservation(reservation.id)
+            if self.saga_log is not None:
+                from hotel_booking.saga import SagaState
+                self.saga_log.move(reservation.id, SagaState.CHARGE_DECLINED)
+            return BookingResult("DepositDeclined")
+        if charge_status == "unconfirmed":
+            if self.saga_log is not None:
+                from hotel_booking.saga import SagaState
+                self.saga_log.move(reservation.id, SagaState.STUCK)
+            return BookingResult("PaymentUnavailable")
+
+        if self.after_charge is not None:
+            self.after_charge(reservation.id)
+
+        reservation.confirm()
+        if hasattr(self.store, "confirm_reservation"):
+            self.store.confirm_reservation(reservation.id)
+        if self.saga_log is not None:
+            from hotel_booking.saga import SagaState
+            self.saga_log.move(reservation.id, SagaState.DONE)
         # The outbox sender writes its note in the same reservation transaction.
         self.notifications.send_confirmation(
             Confirmation(

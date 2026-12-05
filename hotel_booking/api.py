@@ -89,6 +89,12 @@ class CountingReservationStore:
     def keep_clash(self, reservation_id: str, rival_id: str, text: str) -> bool:
         return self._store.keep_clash(reservation_id, rival_id, text)
 
+    def confirm_reservation(self, reservation_id: str) -> bool:
+        return self._store.confirm_reservation(reservation_id)
+
+    def release_reservation(self, reservation_id: str) -> bool:
+        return self._store.release_reservation(reservation_id)
+
 
 def _parse_stay(check_in: object, check_out: object) -> DateRange | None:
     if not isinstance(check_in, str) or not isinstance(check_out, str):
@@ -156,7 +162,6 @@ def create_app(
     notification_counts: Callable[[], NotificationCounts] | None = None,
     reads: Callable[[ReadFrom, Callable[[BookingService], object]], ReadAnswer] | None = None,
     own_writes: ReadYourWrites | None = None,
-    two_phase_commit: Callable[[object, str], object] | None = None,
 ) -> Flask:
     app = Flask(__name__)
     stats = stats or Stats()
@@ -314,13 +319,6 @@ def create_app(
                             services.idempotency.complete(key, result.reservation_id)
                             finalized = True
                             new_booking = True
-                            if two_phase_commit is not None:
-                                if not two_phase_commit(services, result.reservation_id):
-                                    return _problem_response(
-                                        503,
-                                        "NotBooked",
-                                        "The two-phase commit did not finish.",
-                                    )
                             response = _reservation_response(
                                 result.reservation_id,
                                 result.notification_failed,
@@ -339,8 +337,14 @@ def create_app(
                             if result.outcome == "PaymentUnavailable":
                                 return _problem_response(
                                     503,
-                                    "NotBooked",
-                                    "The payment service did not answer.",
+                                    "DepositUnconfirmed",
+                                    "The deposit result could not be confirmed.",
+                                )
+                            if result.outcome == "RoomWithdrawn":
+                                return _problem_response(
+                                    409,
+                                    "RoomWithdrawn",
+                                    "The room was withdrawn from service.",
                                 )
                             return jsonify(error="check_out must be after check_in."), 400
                     finally:
@@ -361,19 +365,18 @@ def create_app(
                 if result.outcome == "PaymentUnavailable":
                     return _problem_response(
                         503,
-                        "NotBooked",
-                        "The payment service did not answer.",
+                        "DepositUnconfirmed",
+                        "The deposit result could not be confirmed.",
+                    )
+                if result.outcome == "RoomWithdrawn":
+                    return _problem_response(
+                        409,
+                        "RoomWithdrawn",
+                        "The room was withdrawn from service.",
                     )
                 if result.reservation_id is None:
                     raise RuntimeError("Accepted booking has no reservation ID.")
                 new_booking = True
-                if two_phase_commit is not None:
-                    if not two_phase_commit(services, result.reservation_id):
-                        return _problem_response(
-                            503,
-                            "NotBooked",
-                            "The two-phase commit did not finish.",
-                        )
                 response = _reservation_response(
                     result.reservation_id,
                     result.notification_failed,

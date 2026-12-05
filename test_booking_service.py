@@ -97,6 +97,27 @@ class BookingServiceTests(unittest.TestCase):
         self.assertEqual("DepositDeclined", str(result))
         self.assertEqual(0, store.count())
         self.assertEqual(100, payments.balance("ali@example.com"))
+
+    def test_room_withdrawn_books_nothing(self):
+        class WithdrawnFrontDesk:
+            def is_in_service(self, room: Room) -> bool:
+                del room
+                return False
+
+        store = InMemoryReservationStore()
+        service = BookingService(
+            [R7, R8],
+            store,
+            SimulatedPaymentService(),
+            FakeNotificationSender(),
+            frontdesk=WithdrawnFrontDesk(),
+        )
+
+        result = service.reserve(MAYA, R7, nov(12, 14))
+
+        self.assertEqual("RoomWithdrawn", str(result))
+        self.assertEqual(0, store.count())
+
     def test_maya_gets_r7_when_it_is_free(self):
         service, _, _ = new_service()
         self.assertEqual("Accepted R101", str(service.reserve(MAYA, R7, nov(12, 14))))

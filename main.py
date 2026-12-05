@@ -25,6 +25,7 @@ from hotel_booking.notifications.outbox import (
 )
 from hotel_booking.notifications.broker import RedisNoteBroker
 from hotel_booking.notifications.email_service import EmailService, PostgresEmailLog
+from hotel_booking.saga import PostgresSagaLog, SagaState
 from hotel_booking.reservations import BookingResult, BookingService, DateRange, Guest
 from hotel_booking.reservations.internal import InMemoryReservationStore
 from hotel_booking.rooms import Room
@@ -103,18 +104,13 @@ def run_web() -> None:
     from hotel_booking.api import CountingReservationStore, RequestServices, Stats, create_app
     from hotel_booking.api_reads import ReadAnswer, ReadFrom, ReadYourWrites
     from hotel_booking.payments.internal import PostgresPaymentService, SimulatedPaymentService
-    from hotel_booking.api_commit import (
-        Outcome,
-        PostgresDecisionLog,
-        PostgresParticipant,
-        TwoPhaseCommit,
-    )
     from hotel_booking.api_cache import AvailabilityCache, RedisKeyValueStore
     from hotel_booking.reservations.internal import (
         PostgresIdempotencyStore,
         PostgresReservationStore,
     )
     from hotel_booking.rooms.internal import PostgresRoomCatalog
+    from hotel_booking.rooms.frontdesk import FrontDesk
     from redis import Redis
 
     database_url = os.environ.get(
@@ -155,6 +151,13 @@ def run_web() -> None:
             except psycopg.OperationalError:
                 payment_connection = None
             payments = PostgresPaymentService(payment_connection)
+            def after_charge(reservation_id: str) -> None:
+                if os.environ.get("HOTEL_CRASH_AFTER_CHARGE") == "1":
+                    print(
+                        f"Crash after charge: {reservation_id}",
+                        flush=True,
+                    )
+                    os._exit(1)
             yield RequestServices(
                 booking=BookingService(
                     rooms,
@@ -162,6 +165,9 @@ def run_web() -> None:
                     payments,
                     OutboxNotificationSender(connection),
                     slow_step_seconds=slow_step_seconds,
+                    frontdesk=FrontDesk(connection),
+                    after_charge=after_charge,
+                    saga_log=PostgresSagaLog(connection),
                 ),
                 idempotency=PostgresIdempotencyStore(connection),
                 hotel_connection=connection,
@@ -245,35 +251,94 @@ def run_web() -> None:
         result = read_on(database_url, work)
         return ReadAnswer(result, ReadFrom.PRIMARY)
 
-    def two_phase_commit(services, reservation_id: str) -> bool:
-        hotel_connection = getattr(services, "hotel_connection", None)
-        payment_connection = getattr(services, "payment_connection", None)
-        if hotel_connection is None:
-            return True
-        if payment_connection is None:
-            return False
+    def resume_unfinished() -> None:
+        with psycopg.connect(database_url, row_factory=dict_row) as hotel:
+            saga_log = PostgresSagaLog(hotel)
+            runs = hotel.execute(
+                """
+                SELECT reservation_id, state
+                FROM saga_runs
+                WHERE state NOT IN ('done','compensated')
+                ORDER BY reservation_id
+                """
+            ).fetchall()
+            for run in runs:
+                reservation_id = run["reservation_id"]
+                if run["state"] != "room_reserved":
+                    continue
+                reservation = hotel.execute(
+                    """
+                    SELECT r.room_number, r.guest_email
+                    FROM reservations r
+                    WHERE r.id=%s
+                    """,
+                    (reservation_id,),
+                ).fetchone()
+                if reservation is None:
+                    continue
+                room = hotel.execute(
+                    "SELECT in_service FROM rooms WHERE room_number=%s",
+                    (reservation["room_number"],),
+                ).fetchone()
+                try:
+                    with psycopg.connect(payments_url, row_factory=dict_row) as payments:
+                        account = payments.execute(
+                            """
+                            SELECT a.closed
+                            FROM accounts a
+                            WHERE a.guest_email=%s
+                            """,
+                            (reservation["guest_email"],),
+                        ).fetchone()
+                        charge = payments.execute(
+                            "SELECT charge_id, amount FROM charges WHERE reservation_id=%s",
+                            (reservation_id,),
+                        ).fetchone()
+                except psycopg.OperationalError:
+                    continue
 
-        def crash_between_phases() -> None:
-            if os.environ.get("HOTEL_CRASH_BETWEEN_PHASES") == "1":
-                print(
-                    f"Crash between phases: booking-{reservation_id} "
-                    f"payment-{reservation_id}",
-                    flush=True,
-                )
-                os._exit(1)
+                if room is not None and not room["in_service"]:
+                    if charge is not None:
+                        with psycopg.connect(payments_url, row_factory=dict_row) as refund_db:
+                            refund_db.execute(
+                                "UPDATE charges SET status='refunded' WHERE charge_id=%s",
+                                (charge["charge_id"],),
+                            )
+                            refund_db.execute(
+                                "UPDATE accounts SET balance=balance+%s WHERE guest_email=%s",
+                                (charge["amount"], reservation["guest_email"]),
+                            )
+                    hotel.execute(
+                        "UPDATE reservations SET status='Cancelled' WHERE id=%s",
+                        (reservation_id,),
+                    )
+                    saga_log.move(reservation_id, SagaState.COMPENSATED)
+                    print(
+                        f"Recovery: {reservation_id} was room_reserved, now compensated",
+                        flush=True,
+                    )
+                elif account is not None and account["closed"]:
+                    saga_log.move(reservation_id, SagaState.STUCK)
+                    print(
+                        f"Recovery: {reservation_id} was room_reserved, now stuck.",
+                        flush=True,
+                    )
+                    print(
+                        f"Note refund r-{reservation_id} refused: the card is closed",
+                        flush=True,
+                    )
+                elif charge is not None:
+                    hotel.execute(
+                        "UPDATE reservations SET status='Confirmed' WHERE id=%s",
+                        (reservation_id,),
+                    )
+                    saga_log.move(reservation_id, SagaState.DONE)
+                    print(
+                        f"Recovery: {reservation_id} was room_reserved, now done.",
+                        flush=True,
+                    )
 
-        coordinator = TwoPhaseCommit(
-            PostgresParticipant(hotel_connection, database_url),
-            PostgresParticipant(payment_connection, payments_url),
-            PostgresDecisionLog(database_url),
-            crash_between_phases,
-        )
-        outcome = coordinator.coordinate(
-            f"booking-{reservation_id}",
-            f"payment-{reservation_id}",
-            reservation_id,
-        )
-        return outcome is Outcome.COMMIT
+    resume_unfinished()
 
     print(f"Serving at http://localhost:{port}", flush=True)
     create_app(
@@ -284,7 +349,6 @@ def run_web() -> None:
         None,
         reads,
         own_writes,
-        two_phase_commit,
     ).run(
         host="127.0.0.1",
         port=port,
