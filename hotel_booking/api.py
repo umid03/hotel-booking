@@ -29,6 +29,8 @@ from hotel_booking.api_reads import READ_FROM_HEADER, ReadAnswer, ReadFrom, Read
 class RequestServices:
     booking: BookingService
     idempotency: IdempotencyStore
+    hotel_connection: object | None = None
+    payment_connection: object | None = None
 
 
 class Stats:
@@ -125,6 +127,18 @@ def _idempotency_key_reused_response() -> Response:
     return response
 
 
+def _problem_response(status: int, title: str, detail: str) -> Response:
+    response = jsonify(
+        type="about:blank",
+        title=title,
+        status=status,
+        detail=detail,
+    )
+    response.status_code = status
+    response.mimetype = "application/problem+json"
+    return response
+
+
 def create_app(
     rooms: list[Room],
     unit_of_work: Callable[[], ContextManager[RequestServices]],
@@ -133,6 +147,7 @@ def create_app(
     notification_counts: Callable[[], NotificationCounts] | None = None,
     reads: Callable[[ReadFrom, Callable[[BookingService], object]], ReadAnswer] | None = None,
     own_writes: ReadYourWrites | None = None,
+    two_phase_commit: Callable[[object, str], object] | None = None,
 ) -> Flask:
     app = Flask(__name__)
     stats = stats or Stats()
@@ -290,6 +305,13 @@ def create_app(
                             services.idempotency.complete(key, result.reservation_id)
                             finalized = True
                             new_booking = True
+                            if two_phase_commit is not None:
+                                if not two_phase_commit(services, result.reservation_id):
+                                    return _problem_response(
+                                        503,
+                                        "NotBooked",
+                                        "The two-phase commit did not finish.",
+                                    )
                             response = _reservation_response(
                                 result.reservation_id,
                                 result.notification_failed,
@@ -299,6 +321,18 @@ def create_app(
                             services.idempotency.release(key)
                             if result.outcome == "Unavailable":
                                 return jsonify(error="Room is unavailable for those dates."), 409
+                            if result.outcome == "DepositDeclined":
+                                return _problem_response(
+                                    402,
+                                    "DepositDeclined",
+                                    "The deposit could not be taken.",
+                                )
+                            if result.outcome == "PaymentUnavailable":
+                                return _problem_response(
+                                    503,
+                                    "NotBooked",
+                                    "The payment service did not answer.",
+                                )
                             return jsonify(error="check_out must be after check_in."), 400
                     finally:
                         if not finalized:
@@ -309,9 +343,28 @@ def create_app(
                     return jsonify(error="Room is unavailable for those dates."), 409
                 if result.outcome == "InvalidDates":
                     return jsonify(error="check_out must be after check_in."), 400
+                if result.outcome == "DepositDeclined":
+                    return _problem_response(
+                        402,
+                        "DepositDeclined",
+                        "The deposit could not be taken.",
+                    )
+                if result.outcome == "PaymentUnavailable":
+                    return _problem_response(
+                        503,
+                        "NotBooked",
+                        "The payment service did not answer.",
+                    )
                 if result.reservation_id is None:
                     raise RuntimeError("Accepted booking has no reservation ID.")
                 new_booking = True
+                if two_phase_commit is not None:
+                    if not two_phase_commit(services, result.reservation_id):
+                        return _problem_response(
+                            503,
+                            "NotBooked",
+                            "The two-phase commit did not finish.",
+                        )
                 response = _reservation_response(
                     result.reservation_id,
                     result.notification_failed,

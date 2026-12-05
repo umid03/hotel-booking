@@ -44,7 +44,8 @@ def names(rooms: list[Room]) -> str:
 def run_demo() -> None:
     store = InMemoryReservationStore()
     email = EmailNotificationSender()
-    service = BookingService(CATALOG.all(), store, email)
+    from hotel_booking.payments.internal import SimulatedPaymentService
+    service = BookingService(CATALOG.all(), store, SimulatedPaymentService(), email)
 
     print(f"Free rooms 12-14 Nov: {names(service.find_free_rooms(nov(12, 14)))}")
     print(f"Maya books R7 12-14 Nov: {service.reserve(MAYA, R7, nov(12, 14))}")
@@ -60,7 +61,14 @@ def run_demo() -> None:
 def run_race() -> None:
     store = InMemoryReservationStore()
     # Each request now spends half a second between checking and saving.
-    service = BookingService(CATALOG.all(), store, EmailNotificationSender(), slow_step_seconds=0.5)
+    from hotel_booking.payments.internal import SimulatedPaymentService
+    service = BookingService(
+        CATALOG.all(),
+        store,
+        SimulatedPaymentService(),
+        EmailNotificationSender(),
+        slow_step_seconds=0.5,
+    )
     stay = nov(12, 14)
     results: dict[str, BookingResult] = {}
 
@@ -87,6 +95,13 @@ def run_web() -> None:
 
     from hotel_booking.api import CountingReservationStore, RequestServices, Stats, create_app
     from hotel_booking.api_reads import ReadAnswer, ReadFrom, ReadYourWrites
+    from hotel_booking.payments.internal import PostgresPaymentService, SimulatedPaymentService
+    from hotel_booking.api_commit import (
+        Outcome,
+        PostgresDecisionLog,
+        PostgresParticipant,
+        TwoPhaseCommit,
+    )
     from hotel_booking.api_cache import AvailabilityCache, RedisKeyValueStore
     from hotel_booking.reservations.internal import (
         PostgresIdempotencyStore,
@@ -102,6 +117,10 @@ def run_web() -> None:
     replica_url = os.environ.get(
         "HOTEL_REPLICA_URL",
         "postgresql://hotel_booking:hotel_booking_dev@localhost:5433/hotel_booking",
+    )
+    payments_url = os.environ.get(
+        "PAYMENTS_DATABASE_URL",
+        "postgresql://hotel_booking:hotel_booking_dev@localhost:5434/payments",
     )
     catalog = PostgresRoomCatalog(database_url)
     rooms = catalog.all()
@@ -120,15 +139,29 @@ def run_web() -> None:
                 PostgresReservationStore(database_url, connection),
                 stats,
             )
+            try:
+                payment_connection = psycopg.connect(
+                    payments_url,
+                    row_factory=dict_row,
+                    connect_timeout=2,
+                )
+            except psycopg.OperationalError:
+                payment_connection = None
+            payments = PostgresPaymentService(payment_connection)
             yield RequestServices(
                 booking=BookingService(
                     rooms,
                     store,
+                    payments,
                     notifications,
                     slow_step_seconds=slow_step_seconds,
                 ),
                 idempotency=PostgresIdempotencyStore(connection),
+                hotel_connection=connection,
+                payment_connection=payment_connection,
             )
+            if payment_connection is not None:
+                payment_connection.close()
 
     redis = Redis(host="localhost", port=6379, decode_responses=True)
     redis.ping()
@@ -149,7 +182,12 @@ def run_web() -> None:
                 PostgresReservationStore(database, connection),
                 stats,
             )
-            service = BookingService(rooms, store, EmailNotificationSender())
+            service = BookingService(
+                rooms,
+                store,
+                SimulatedPaymentService(),
+                EmailNotificationSender(),
+            )
             return work(service)
 
     def reads(wanted: ReadFrom, work):
@@ -165,6 +203,36 @@ def run_web() -> None:
         result = read_on(database_url, work)
         return ReadAnswer(result, ReadFrom.PRIMARY)
 
+    def two_phase_commit(services, reservation_id: str) -> bool:
+        hotel_connection = getattr(services, "hotel_connection", None)
+        payment_connection = getattr(services, "payment_connection", None)
+        if hotel_connection is None:
+            return True
+        if payment_connection is None:
+            return False
+
+        def crash_between_phases() -> None:
+            if os.environ.get("HOTEL_CRASH_BETWEEN_PHASES") == "1":
+                print(
+                    f"Crash between phases: booking-{reservation_id} "
+                    f"payment-{reservation_id}",
+                    flush=True,
+                )
+                os._exit(1)
+
+        coordinator = TwoPhaseCommit(
+            PostgresParticipant(hotel_connection, database_url),
+            PostgresParticipant(payment_connection, payments_url),
+            PostgresDecisionLog(database_url),
+            crash_between_phases,
+        )
+        outcome = coordinator.coordinate(
+            f"booking-{reservation_id}",
+            f"payment-{reservation_id}",
+            reservation_id,
+        )
+        return outcome is Outcome.COMMIT
+
     print(f"Serving at http://localhost:{port}", flush=True)
     try:
         create_app(
@@ -175,6 +243,7 @@ def run_web() -> None:
             notifications.counts,
             reads,
             own_writes,
+            two_phase_commit,
         ).run(
             host="127.0.0.1",
             port=port,

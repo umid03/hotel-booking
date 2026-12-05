@@ -22,6 +22,7 @@ from hotel_booking.notifications.internal import (
     EmailNotificationSender,
     QueuedNotificationSender,
 )
+from hotel_booking.payments.internal import SimulatedPaymentService
 from hotel_booking.reservations import BookingService, DateRange, OverlapRejected, Reservation
 from hotel_booking.reservations.internal import (
     InMemoryIdempotencyStore,
@@ -76,6 +77,7 @@ def new_app(
             booking=BookingService(
                 [R7, R8],
                 CountingReservationStore(store, stats),
+                SimulatedPaymentService(),
                 EmailNotificationSender(),
                 slow_step_seconds=slow_step_seconds,
             ),
@@ -93,6 +95,7 @@ def new_app(
         service = BookingService(
             [R7, R8],
             CountingReservationStore(source, stats),
+            SimulatedPaymentService(),
             EmailNotificationSender(),
             slow_step_seconds=slow_step_seconds,
         )
@@ -167,7 +170,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(200, openapi.status_code)
         self.assertIn("  /rooms/availability:", spec)
         self.assertNotIn("  /rooms:", spec)
-        self.assertIn("version: 1.4.0", spec)
+        self.assertIn("version: 1.5.0", spec)
         self.assertIn("name: Idempotency-Key", spec)
         self.assertIn('"422":', spec)
         for field in (

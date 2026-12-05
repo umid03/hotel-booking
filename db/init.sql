@@ -66,3 +66,9 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
 );
 
 SELECT pg_create_physical_replication_slot('replica');
+
+CREATE TABLE IF NOT EXISTS decisions (
+    reservation_id TEXT PRIMARY KEY,
+    decision TEXT NOT NULL CHECK (decision IN ('commit', 'abort')),
+    decided_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);

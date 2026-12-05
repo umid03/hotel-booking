@@ -6,6 +6,8 @@ import unittest
 from datetime import date
 
 from hotel_booking.notifications.internal import SmsNotificationSender
+from hotel_booking.payments.internal import SimulatedPaymentService
+from hotel_booking.payments import PaymentStatus
 from hotel_booking.reservations import (
     BookingService,
     DateRange,
@@ -50,14 +52,51 @@ class RejectingReservationStore(InMemoryReservationStore):
         raise OverlapRejected("test conflict")
 
 
+class DecliningPaymentService:
+    def take_deposit(self, reservation_id, guest_email, amount):
+        return PaymentStatus.DECLINED
+
+
 def new_service(failing_sender: bool = False):
     """The only place that builds the service: after the refactoring it takes any sender."""
     store = InMemoryReservationStore()
     sender = FakeNotificationSender(failing_sender)
-    return BookingService([R7, R8], store, sender), store, sender
+    return BookingService([R7, R8], store, SimulatedPaymentService(), sender), store, sender
 
 
 class BookingServiceTests(unittest.TestCase):
+    def test_a_booking_takes_the_deposit(self):
+        store = InMemoryReservationStore()
+        payments = SimulatedPaymentService()
+        service = BookingService(
+            [R7, R8],
+            store,
+            payments,
+            FakeNotificationSender(),
+        )
+
+        result = service.reserve(MAYA, R7, nov(12, 14))
+
+        self.assertEqual("Accepted R101", str(result))
+        self.assertEqual(260, payments.balance("maya@example.com"))
+        self.assertEqual(1, store.count())
+
+    def test_a_declined_deposit_books_nothing(self):
+        store = InMemoryReservationStore()
+        payments = SimulatedPaymentService()
+        service = BookingService(
+            [R7, R8],
+            store,
+            payments,
+            FakeNotificationSender(),
+        )
+        ali = Guest("Ali", "ali@example.com")
+
+        result = service.reserve(ali, R7, nov(12, 14))
+
+        self.assertEqual("DepositDeclined", str(result))
+        self.assertEqual(0, store.count())
+        self.assertEqual(100, payments.balance("ali@example.com"))
     def test_maya_gets_r7_when_it_is_free(self):
         service, _, _ = new_service()
         self.assertEqual("Accepted R101", str(service.reserve(MAYA, R7, nov(12, 14))))
@@ -101,7 +140,7 @@ class BookingServiceTests(unittest.TestCase):
     def test_store_rejection_returns_unavailable_without_sending_confirmation(self):
         sender = FakeNotificationSender()
         store = RejectingReservationStore()
-        service = BookingService([R7, R8], store, sender)
+        service = BookingService([R7, R8], store, SimulatedPaymentService(), sender)
 
         result = service.reserve(MAYA, R7, nov(12, 14))
 
@@ -111,7 +150,12 @@ class BookingServiceTests(unittest.TestCase):
 
     def test_sms_confirmations_need_no_change_to_booking_service(self):
         sms = SmsNotificationSender()
-        service = BookingService([R7, R8], InMemoryReservationStore(), sms)
+        service = BookingService(
+            [R7, R8],
+            InMemoryReservationStore(),
+            SimulatedPaymentService(),
+            sms,
+        )
         service.reserve(MAYA, R7, nov(12, 14))
         self.assertEqual(1, sms.sent)
 

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Hotel Booking API
-  version: 1.4.0
+  version: 1.5.0
 servers:
   - url: http://localhost:5080
 paths:
@@ -112,6 +112,18 @@ paths:
                 $ref: "#/components/schemas/Error"
         "422":
           description: Idempotency-Key was reused for a different request
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "402":
+          description: Deposit was declined
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Booking was not committed because payment was unavailable
           content:
             application/problem+json:
               schema:
@@ -303,7 +315,7 @@ components:
           example: about:blank
         title:
           type: string
-          example: IdempotencyKeyReused
+          enum: [IdempotencyKeyReused, DepositDeclined, NotBooked, NotFound]
         status:
           type: integer
           enum: [422]

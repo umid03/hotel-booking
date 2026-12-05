@@ -9,9 +9,13 @@ from typing import Protocol
 class PaymentStatus(Enum):
     PAID = "Paid"
     DECLINED = "Declined"
+    UNAVAILABLE = "Unavailable"
 
 
 class PaymentService(Protocol):
-    """Booking does not call it yet: the booking saga uses it in P17."""
-
-    def take_deposit(self, reservation_id: str, amount: Decimal) -> PaymentStatus: ...
+    def take_deposit(
+        self,
+        reservation_id: str,
+        guest_email: str,
+        amount: Decimal,
+    ) -> PaymentStatus: ...

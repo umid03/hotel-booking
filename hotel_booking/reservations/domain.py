@@ -15,6 +15,9 @@ class DateRange:
     def is_valid(self) -> bool:
         return self.check_out > self.check_in
 
+    def nights(self) -> int:
+        return (self.check_out - self.check_in).days
+
 
 @dataclass(frozen=True)
 class Guest:

@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Protocol
 
 from hotel_booking.notifications import Confirmation, NotificationSender
+from hotel_booking.payments import PaymentService, PaymentStatus
 from hotel_booking.reservations.domain import DateRange, Guest, Reservation
 from hotel_booking.rooms import Room
 
@@ -38,10 +40,17 @@ class BookingResult:
 class BookingService:
     """Owns the booking rule. Uses only the public contracts of Rooms and Notifications."""
 
-    def __init__(self, rooms: list[Room], store: ReservationStore, notifications: NotificationSender,
-                 slow_step_seconds: float = 0) -> None:
+    def __init__(
+        self,
+        rooms: list[Room],
+        store: ReservationStore,
+        payments: PaymentService,
+        notifications: NotificationSender,
+        slow_step_seconds: float = 0,
+    ) -> None:
         self.rooms = rooms
         self.store = store
+        self.payments = payments
         self.notifications = notifications
         self.slow_step_seconds = slow_step_seconds
 
@@ -60,6 +69,15 @@ class BookingService:
         time.sleep(self.slow_step_seconds)  # 0 normally; the race demo makes this step slow
 
         reservation = Reservation(self.store.next_reservation_id(), guest, room, stay)
+        deposit_status = self.payments.take_deposit(
+            reservation.id,
+            guest.email,
+            Decimal("120") * stay.nights(),
+        )
+        if deposit_status is PaymentStatus.DECLINED:
+            return BookingResult("DepositDeclined")
+        if deposit_status is PaymentStatus.UNAVAILABLE:
+            return BookingResult("PaymentUnavailable")
         try:
             self.store.save(reservation)
         except OverlapRejected:
