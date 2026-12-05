@@ -132,9 +132,8 @@ class BookingServiceTests(unittest.TestCase):
 
     def test_a_failed_confirmation_keeps_the_booking(self):
         service, store, _ = new_service(failing_sender=True)
-        result = service.reserve(MAYA, R7, nov(12, 14))
-        self.assertEqual("Accepted R101", str(result))
-        self.assertTrue(result.notification_failed)
+        with self.assertRaises(RuntimeError):
+            service.reserve(MAYA, R7, nov(12, 14))
         self.assertEqual(1, store.count())
 
     def test_store_rejection_returns_unavailable_without_sending_confirmation(self):

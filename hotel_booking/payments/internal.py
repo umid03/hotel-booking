@@ -22,6 +22,27 @@ class SimulatedPaymentService:
     def balance(self, guest_email: str) -> Decimal:
         return self._balances.get(guest_email, Decimal("0"))
 
+    def charge(
+        self,
+        charge_id: str,
+        reservation_id: str,
+        guest_email: str,
+        amount: Decimal,
+    ) -> str:
+        del charge_id
+        del reservation_id
+        if "ali@" in guest_email:
+            return "declined"
+        balance = self._balances.setdefault(guest_email, Decimal("500"))
+        if balance < amount:
+            return "declined"
+        self._balances[guest_email] = balance - amount
+        return "charged"
+
+    def refund(self, charge_id: str, guest_email: str) -> str:
+        del charge_id
+        return "refunded"
+
     def take_deposit(
         self,
         reservation_id: str,
@@ -81,3 +102,81 @@ class PostgresPaymentService:
             return PaymentStatus.PAID
         except psycopg.OperationalError:
             return PaymentStatus.UNAVAILABLE
+
+    def charge(
+        self,
+        charge_id: str,
+        reservation_id: str,
+        guest_email: str,
+        amount: Decimal,
+    ) -> str:
+        if self._connection is None:
+            return "unconfirmed"
+        try:
+            with self._connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT balance, closed
+                    FROM accounts
+                    WHERE guest_email=%s
+                    FOR UPDATE
+                    """,
+                    (guest_email,),
+                )
+                row = cursor.fetchone()
+                if row is None or row["closed"] or Decimal(str(row["balance"])) < amount:
+                    cursor.execute(
+                        """
+                        INSERT INTO charges
+                            (charge_id,reservation_id,guest_email,amount,status)
+                        VALUES (%s,%s,%s,%s,'declined')
+                        ON CONFLICT (charge_id) DO NOTHING
+                        """,
+                        (charge_id, reservation_id, guest_email, amount),
+                    )
+                    return "declined"
+                cursor.execute(
+                    """
+                    UPDATE accounts
+                    SET balance=balance-%s
+                    WHERE guest_email=%s
+                    """,
+                    (amount, guest_email),
+                )
+                cursor.execute(
+                    """
+                    INSERT INTO charges
+                        (charge_id,reservation_id,guest_email,amount,status)
+                    VALUES (%s,%s,%s,%s,'charged')
+                    ON CONFLICT (charge_id) DO UPDATE
+                    SET status=EXCLUDED.status
+                    """,
+                    (charge_id, reservation_id, guest_email, amount),
+                )
+            return "charged"
+        except psycopg.OperationalError:
+            return "unconfirmed"
+
+    def refund(self, charge_id: str, guest_email: str) -> str:
+        if self._connection is None:
+            return "unconfirmed"
+        try:
+            with self._connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    UPDATE charges
+                    SET status='refunded'
+                    WHERE charge_id=%s
+                    RETURNING amount
+                    """,
+                    (charge_id,),
+                )
+                row = cursor.fetchone()
+                if row is not None:
+                    cursor.execute(
+                        "UPDATE accounts SET balance=balance+%s WHERE guest_email=%s",
+                        (row["amount"], guest_email),
+                    )
+            return "refunded"
+        except psycopg.OperationalError:
+            return "unconfirmed"

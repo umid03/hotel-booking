@@ -320,3 +320,10 @@ O'lchovlar `docs/queue-trace.md` da, qaror `docs/adr-004-notification-concurrenc
   `R102` 200 va `Hotel-Read-From: primary` oldi; cookie siz shu bronni 404 va
   `Hotel-Read-From: replica` oldi; 6 soniyadan keyin cookie ham 404 va replica
   oldi.
+
+# P12c design notes
+
+- Agar karta kompaniyam bizniki bo'lsa, depozit va saga holatini
+  `payments` o'rniga hotel bazasiga qaytarardim, chunki reyting va charge
+  yozuvlari bir transaction ichida bo'lib recovery atomiklashadi. Lekin payment
+  uzilishlari va fraud audit uchun payments chegarasini saqlash ishonchliroq.

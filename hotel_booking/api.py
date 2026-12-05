@@ -80,6 +80,15 @@ class CountingReservationStore:
     def count_confirmed(self, room: Room, stay: DateRange) -> int:
         return self._store.count_confirmed(room, stay)
 
+    def lock_special_request(self, reservation_id: str):
+        return self._store.lock_special_request(reservation_id)
+
+    def write_special_request(self, reservation_id: str, text: str, version: dict) -> None:
+        self._store.write_special_request(reservation_id, text, version)
+
+    def keep_clash(self, reservation_id: str, rival_id: str, text: str) -> bool:
+        return self._store.keep_clash(reservation_id, rival_id, text)
+
 
 def _parse_stay(check_in: object, check_out: object) -> DateRange | None:
     if not isinstance(check_in, str) or not isinstance(check_out, str):
@@ -392,16 +401,68 @@ def create_app(
                 response.status_code = 404
                 response.mimetype = "application/problem+json"
                 return response
+            special = service.store.lock_special_request(reservation_id)
+            special_request = special[0] if special is not None else None
+            version = special[1] if special is not None else {}
             response = jsonify(
                 id=found.id,
                 room=found.room.number,
                 checkIn=found.stay.check_in.isoformat(),
                 checkOut=found.stay.check_out.isoformat(),
                 status=found.status.value,
+                specialRequest=special_request,
+                version=version,
             )
             return response
 
         return answered(reads(own_writes.choose(request), find))
+
+    @app.put("/reservations/<reservation_id>/special-request")
+    def edit_special_request(reservation_id: str):
+        try:
+            payload = request.get_json()
+        except (BadRequest, UnsupportedMediaType):
+            return _problem_response(400, "InvalidRequest", "Invalid edit.")
+        if not isinstance(payload, dict):
+            return _problem_response(400, "InvalidRequest", "Invalid edit.")
+        text = payload.get("specialRequest")
+        based_on = payload.get("basedOn")
+        if not isinstance(text, str) or not isinstance(based_on, dict):
+            return _problem_response(400, "InvalidRequest", "Invalid edit.")
+
+        with unit_of_work() as services:
+            found = services.booking.find_reservation(reservation_id)
+            if found is not None and found.status.value == "Pending":
+                response = _problem_response(
+                    409,
+                    "BookingInProgress",
+                    "The booking is in progress.",
+                )
+                response.headers["Retry-After"] = "1"
+                return response
+            outcome = services.booking.edit_special_request(
+                reservation_id,
+                text,
+                based_on,
+            )
+        if outcome == "NotFound":
+            return _problem_response(404, "NotFound", "Reservation not found.")
+        if outcome == "VersionStale":
+            return _problem_response(409, "VersionStale", "The edit is stale.")
+        if outcome == "EditClash":
+            return _problem_response(409, "EditClash", "The edit clashed.")
+        if outcome == "InvalidRequest":
+            return _problem_response(400, "InvalidRequest", "Invalid special request.")
+        with unit_of_work() as services:
+            found = services.booking.find_reservation(reservation_id)
+            special = services.booking.store.lock_special_request(reservation_id)
+        response = jsonify(
+            specialRequest=text,
+            version=special[1] if special is not None else {},
+        )
+        response.status_code = 200
+        own_writes.remember(response)
+        return response
 
     @app.delete("/reservations/<reservation_id>")
     def cancel_reservation(reservation_id: str):

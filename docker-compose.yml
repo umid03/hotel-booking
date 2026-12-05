@@ -20,6 +20,19 @@ services:
       retries: 10
       start_period: 10s
 
+  broker:
+    image: redis:8
+    command: redis-server --appendonly yes --appendfsync always
+    ports:
+      - "6380:6379"
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - broker-data:/data
+
   replica:
     image: postgres:18
     user: postgres
@@ -83,3 +96,4 @@ volumes:
   postgres_data:
   replica_data:
   payments_data:
+  broker-data:

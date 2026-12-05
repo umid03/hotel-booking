@@ -1,6 +1,15 @@
 CREATE TABLE accounts (
     guest_email TEXT PRIMARY KEY,
-    balance NUMERIC(10,2) NOT NULL
+    balance NUMERIC(10,2) NOT NULL,
+    closed BOOLEAN NOT NULL DEFAULT false
+);
+
+CREATE TABLE charges (
+    charge_id TEXT PRIMARY KEY,
+    reservation_id TEXT NOT NULL,
+    guest_email TEXT NOT NULL,
+    amount NUMERIC(10,2) NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('charged','refunded','declined'))
 );
 
 CREATE TABLE payments (

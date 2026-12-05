@@ -1,6 +1,6 @@
 # ADR-007: bron va depozit uchun ikki fazali commit
 
-- Status: accepted
+- Status: Superseded by ADR-008
 - Date: 2026-12-05
 - Extends: ADR-003 (bron qoidasi bazada), ADR-005 (xavfsiz qayta urinish)
 

@@ -22,6 +22,7 @@ CREATE EXTENSION IF NOT EXISTS btree_gist;
 
 DO $$
 BEGIN
+    ALTER TABLE reservations DROP CONSTRAINT IF EXISTS reservations_no_overlap;
     IF NOT EXISTS (
         SELECT 1
         FROM pg_constraint
@@ -34,7 +35,7 @@ BEGIN
                 room_number WITH =,
                 daterange(check_in, check_out, '[)') WITH &&
             )
-            WHERE (status = 'Confirmed');
+            WHERE (status IN ('Pending', 'Confirmed'));
     END IF;
 END
 $$;
@@ -66,6 +67,47 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
 );
 
 SELECT pg_create_physical_replication_slot('replica');
+
+ALTER TABLE rooms ADD COLUMN IF NOT EXISTS in_service BOOLEAN NOT NULL DEFAULT true;
+
+ALTER TABLE reservations ADD COLUMN IF NOT EXISTS special_request TEXT;
+ALTER TABLE reservations ADD COLUMN IF NOT EXISTS version JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE reservations DROP CONSTRAINT IF EXISTS reservations_special_request_check;
+ALTER TABLE reservations ADD CONSTRAINT reservations_special_request_check
+    CHECK (special_request IS NULL OR char_length(special_request) BETWEEN 1 AND 200);
+
+CREATE TABLE IF NOT EXISTS clashes (
+    reservation_id TEXT NOT NULL,
+    rival_id TEXT NOT NULL,
+    special_request TEXT NOT NULL,
+    UNIQUE NULLS NOT DISTINCT (reservation_id, rival_id, special_request)
+);
+
+ALTER TABLE reservations DROP CONSTRAINT IF EXISTS reservations_status_check;
+ALTER TABLE reservations ADD CONSTRAINT reservations_status_check
+    CHECK (status IN ('Pending', 'Confirmed', 'Cancelled'));
+
+CREATE TABLE IF NOT EXISTS outbox (
+    id BIGINT GENERATED ALWAYS AS IDENTITY (START WITH 9001),
+    reservation_id TEXT NOT NULL,
+    event TEXT NOT NULL,
+    payload JSONB NOT NULL,
+    sent BOOLEAN NOT NULL DEFAULT false,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (reservation_id, event)
+);
+
+CREATE TABLE IF NOT EXISTS saga_runs (
+    reservation_id TEXT PRIMARY KEY,
+    state TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS emails (
+    note_id BIGINT PRIMARY KEY,
+    reservation_id TEXT NOT NULL,
+    guest_email TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS decisions (
     reservation_id TEXT PRIMARY KEY,

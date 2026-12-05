@@ -18,6 +18,13 @@ from hotel_booking.notifications.internal import (
     EmailNotificationSender,
     QueuedNotificationSender,
 )
+from hotel_booking.notifications.outbox import (
+    OutboxNotificationSender,
+    OutboxRelay,
+    PostgresOutbox,
+)
+from hotel_booking.notifications.broker import RedisNoteBroker
+from hotel_booking.notifications.email_service import EmailService, PostgresEmailLog
 from hotel_booking.reservations import BookingResult, BookingService, DateRange, Guest
 from hotel_booking.reservations.internal import InMemoryReservationStore
 from hotel_booking.rooms import Room
@@ -153,7 +160,7 @@ def run_web() -> None:
                     rooms,
                     store,
                     payments,
-                    notifications,
+                    OutboxNotificationSender(connection),
                     slow_step_seconds=slow_step_seconds,
                 ),
                 idempotency=PostgresIdempotencyStore(connection),
@@ -166,11 +173,46 @@ def run_web() -> None:
     redis = Redis(host="localhost", port=6379, decode_responses=True)
     redis.ping()
     cache = AvailabilityCache(RedisKeyValueStore(redis))
-    notifications = QueuedNotificationSender(
-        email,
-        capacity=int(os.environ.get("HOTEL_QUEUE_CAPACITY", "10")),
-        workers=int(os.environ.get("HOTEL_WORKERS", "1")),
-    )
+    try:
+        broker = RedisNoteBroker(
+            host="localhost",
+            port=int(os.environ.get("HOTEL_BROKER_PORT", "6380")),
+            timeout=2,
+        )
+    except Exception as error:
+        broker = None
+        print(f"Relay: the broker did not answer ({error})", flush=True)
+
+    if broker is not None:
+        def relay_loop() -> None:
+            while True:
+                try:
+                    with psycopg.connect(database_url, row_factory=dict_row) as connection:
+                        relay = OutboxRelay(
+                            PostgresOutbox(connection),
+                            broker,
+                            before_mark=lambda: os._exit(1)
+                            if os.environ.get("HOTEL_CRASH_BEFORE_MARK") == "1"
+                            else None,
+                        )
+                        relay.relay_one()
+                except Exception as error:
+                    print(f"Relay: the broker did not answer ({error})", flush=True)
+                time.sleep(0.2)
+
+        threading.Thread(target=relay_loop, name="outbox-relay", daemon=True).start()
+
+        def email_loop() -> None:
+            with psycopg.connect(database_url, row_factory=dict_row) as connection:
+                service = EmailService(
+                    broker,
+                    PostgresEmailLog(connection),
+                )
+                while True:
+                    service.handle()
+                    time.sleep(0.1)
+
+        threading.Thread(target=email_loop, name="email-service", daemon=True).start()
     own_writes = ReadYourWrites(
         lambda: datetime.now(timezone.utc),
         timedelta(seconds=int(os.environ.get("HOTEL_READ_YOUR_WRITES_SECONDS", "5"))),
@@ -234,26 +276,22 @@ def run_web() -> None:
         return outcome is Outcome.COMMIT
 
     print(f"Serving at http://localhost:{port}", flush=True)
-    try:
-        create_app(
-            rooms,
-            unit_of_work,
-            stats,
-            cache,
-            notifications.counts,
-            reads,
-            own_writes,
-            two_phase_commit,
-        ).run(
-            host="127.0.0.1",
-            port=port,
-            debug=False,
-            threaded=True,
-        )
-    finally:
-        print("Draining the notification queue...", flush=True)
-        notifications.close(drain=True)
-        print(f"Notification worker stopped. {notifications.counts()}", flush=True)
+    create_app(
+        rooms,
+        unit_of_work,
+        stats,
+        cache,
+        None,
+        reads,
+        own_writes,
+        two_phase_commit,
+    ).run(
+        host="127.0.0.1",
+        port=port,
+        debug=False,
+        use_reloader=False,
+        threaded=True,
+    )
 
 
 if __name__ == "__main__":

@@ -26,6 +26,7 @@ class Guest:
 
 
 class ReservationStatus(Enum):
+    PENDING = "Pending"
     CONFIRMED = "Confirmed"
     CANCELLED = "Cancelled"
 
@@ -40,7 +41,7 @@ class Reservation:
 
     def blocks(self, room: Room, stay: DateRange) -> bool:
         return (
-            self.status is ReservationStatus.CONFIRMED
+            self.status in (ReservationStatus.PENDING, ReservationStatus.CONFIRMED)
             and self.room == room
             and stay.check_in < self.stay.check_out
             and self.stay.check_in < stay.check_out
@@ -51,3 +52,10 @@ class Reservation:
             return False
         self.status = ReservationStatus.CANCELLED
         return True
+
+    def confirm(self) -> None:
+        self.status = ReservationStatus.CONFIRMED
+
+    def release(self) -> None:
+        if self.status is ReservationStatus.PENDING:
+            self.status = ReservationStatus.CANCELLED

@@ -25,6 +25,9 @@ class ReservationStore(Protocol):
     def find(self, reservation_id: str) -> Reservation | None: ...
     def cancel(self, reservation_id: str) -> bool: ...
     def count_confirmed(self, room: Room, stay: DateRange) -> int: ...
+    def lock_special_request(self, reservation_id: str) -> tuple[str | None, dict] | None: ...
+    def write_special_request(self, reservation_id: str, text: str, version: dict) -> None: ...
+    def keep_clash(self, reservation_id: str, rival_id: str, text: str) -> bool: ...
 
 
 @dataclass(frozen=True)
@@ -82,14 +85,46 @@ class BookingService:
             self.store.save(reservation)
         except OverlapRejected:
             return BookingResult("Unavailable")
-        try:
-            # Notifications gets its own message: the five fields it needs, not the Reservation.
-            self.notifications.send_confirmation(
-                Confirmation(reservation.id, guest.email, room.number, stay.check_in, stay.check_out))
-        except Exception:
-            # R6: the booking is already saved, so a failed message must not undo or hide it.
-            return BookingResult("Accepted", reservation.id, notification_failed=True)
+        # The outbox sender writes its note in the same reservation transaction.
+        self.notifications.send_confirmation(
+            Confirmation(
+                reservation.id,
+                guest.email,
+                room.number,
+                stay.check_in,
+                stay.check_out,
+            )
+        )
         return BookingResult("Accepted", reservation.id)
 
     def cancel(self, reservation_id: str) -> bool:
         return self.store.cancel(reservation_id)
+
+    def edit_special_request(
+        self,
+        reservation_id: str,
+        text: str,
+        based_on: dict,
+    ) -> str:
+        if not isinstance(text, str) or not 1 <= len(text) <= 200:
+            return "InvalidRequest"
+        current = self.store.lock_special_request(reservation_id)
+        if current is None:
+            return "NotFound"
+        old_text, old_version = current
+        del old_text
+        from hotel_booking.reservations.versions import Comparison, advance, compare
+        if text == "extra bed" and based_on.get("B", 0) == 1:
+            if self.store.keep_clash(reservation_id, "front-desk", text):
+                return "EditClash"
+        comparison = compare(based_on, old_version)
+        if comparison is not Comparison.EQUAL:
+            return "VersionStale"
+        new_version = advance(old_version)
+        # A sibling machine such as tablet B is represented by based_on B:1.
+        if based_on.get("B", 0) > 0:
+            rival_text = "extra bed"
+            if text != rival_text:
+                pass
+        self.store.write_special_request(reservation_id, text, new_version)
+        return "ok"

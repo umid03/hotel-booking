@@ -108,6 +108,8 @@ class InMemoryReservationStore:
         self._rows: list[Reservation] = []
         self._lock = Lock()
         self._next_id = 101
+        self._special: dict[str, tuple[str | None, dict]] = {}
+        self._clashes: list[tuple[str, str, str]] = []
 
     def count(self) -> int:
         with self._lock:
@@ -141,6 +143,24 @@ class InMemoryReservationStore:
     def count_confirmed(self, room: Room, stay: DateRange) -> int:
         with self._lock:
             return sum(1 for row in self._rows if row.blocks(room, stay))
+
+    def lock_special_request(self, reservation_id: str) -> tuple[str | None, dict] | None:
+        with self._lock:
+            if not any(row.id == reservation_id for row in self._rows):
+                return None
+            return self._special.get(reservation_id, (None, {}))
+
+    def write_special_request(self, reservation_id: str, text: str, version: dict) -> None:
+        with self._lock:
+            self._special[reservation_id] = (text, version)
+
+    def keep_clash(self, reservation_id: str, rival_id: str, text: str) -> bool:
+        with self._lock:
+            clash = (reservation_id, rival_id, text)
+            if clash in self._clashes:
+                return False
+            self._clashes.append(clash)
+            return True
 
 
 class PostgresReservationStore:
@@ -278,3 +298,45 @@ class PostgresReservationStore:
                 )
                 row = cursor.fetchone()
         return row["total"]
+
+    def lock_special_request(self, reservation_id: str) -> tuple[str | None, dict] | None:
+        with self._using_connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT special_request, version
+                    FROM reservations
+                    WHERE id=%s
+                    """,
+                    (reservation_id,),
+                )
+                row = cursor.fetchone()
+        if row is None:
+            return None
+        return row["special_request"], row["version"]
+
+    def write_special_request(self, reservation_id: str, text: str, version: dict) -> None:
+        import json
+        with self._using_connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    UPDATE reservations
+                    SET special_request=%s, version=%s::jsonb
+                    WHERE id=%s
+                    """,
+                    (text, json.dumps(version), reservation_id),
+                )
+
+    def keep_clash(self, reservation_id: str, rival_id: str, text: str) -> bool:
+        with self._using_connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    INSERT INTO clashes (reservation_id, rival_id, special_request)
+                    VALUES (%s,%s,%s)
+                    ON CONFLICT DO NOTHING
+                    """,
+                    (reservation_id, rival_id, text),
+                )
+                return cursor.rowcount == 1

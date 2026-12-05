@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Hotel Booking API
-  version: 1.5.0
+  version: 1.6.0
 servers:
   - url: http://localhost:5080
 paths:
@@ -161,6 +161,38 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
+    put:
+      operationId: editSpecialRequest
+      summary: Edit a reservation special request
+      parameters:
+        - in: path
+          name: reservation_id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [specialRequest, basedOn]
+              properties:
+                specialRequest:
+                  type: string
+                  minLength: 1
+                  maxLength: 200
+                basedOn:
+                  type: object
+      responses:
+        "200":
+          description: Edit accepted
+        "400":
+          description: InvalidRequest
+        "404":
+          description: NotFound
+        "409":
+          description: VersionStale, EditClash, or BookingInProgress
     delete:
       operationId: cancelReservation
       summary: Cancel a reservation
@@ -202,7 +234,11 @@ components:
           format: date
         status:
           type: string
-          enum: [Confirmed, Cancelled]
+          enum: [Pending, Confirmed, Cancelled]
+        specialRequest:
+          type: [string, "null"]
+        version:
+          type: object
     Stats:
       type: object
       required:
@@ -315,7 +351,7 @@ components:
           example: about:blank
         title:
           type: string
-          enum: [IdempotencyKeyReused, DepositDeclined, NotBooked, NotFound]
+          enum: [IdempotencyKeyReused, DepositDeclined, NotBooked, NotFound, RoomWithdrawn, DepositUnconfirmed, BookingInProgress, VersionStale, EditClash, InvalidRequest]
         status:
           type: integer
           enum: [422]

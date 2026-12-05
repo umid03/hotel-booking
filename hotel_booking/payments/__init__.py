@@ -12,6 +12,12 @@ class PaymentStatus(Enum):
     UNAVAILABLE = "Unavailable"
 
 
+class ChargeStatus(Enum):
+    CHARGED = "charged"
+    DECLINED = "declined"
+    UNCONFIRMED = "unconfirmed"
+
+
 class PaymentService(Protocol):
     def take_deposit(
         self,

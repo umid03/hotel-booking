@@ -146,6 +146,92 @@ class ApiTests(unittest.TestCase):
     def setUp(self) -> None:
         self.client, self.stats = new_client()
 
+    def test_late_checkout_edit_returns_200_and_version(self) -> None:
+        booked = self.client.post(
+            "/reservations",
+            json={
+                "guest": {"name": "Maya", "email": "maya@example.com"},
+                "room_number": "R7",
+                "check_in": "2026-11-12",
+                "check_out": "2026-11-14",
+            },
+        )
+        rid = booked.json["reservation_id"]
+        response = self.client.put(
+            f"/reservations/{rid}/special-request",
+            json={"specialRequest": "late checkout", "basedOn": {}},
+        )
+        self.assertEqual(200, response.status_code)
+        self.assertEqual({"A": 1}, response.json["version"])
+
+    def test_second_edit_is_version_stale(self) -> None:
+        booked = self.client.post(
+            "/reservations",
+            json={
+                "guest": {"name": "Maya", "email": "maya@example.com"},
+                "room_number": "R7",
+                "check_in": "2026-11-12",
+                "check_out": "2026-11-14",
+            },
+        )
+        rid = booked.json["reservation_id"]
+        self.client.put(
+            f"/reservations/{rid}/special-request",
+            json={"specialRequest": "late checkout", "basedOn": {}},
+        )
+        response = self.client.put(
+            f"/reservations/{rid}/special-request",
+            json={"specialRequest": "early check-in", "basedOn": {}},
+        )
+        self.assertEqual(409, response.status_code)
+        self.assertEqual("VersionStale", response.json["title"])
+
+    def test_concurrent_extra_bed_edit_records_clash(self) -> None:
+        booked = self.client.post(
+            "/reservations",
+            json={
+                "guest": {"name": "Maya", "email": "maya@example.com"},
+                "room_number": "R7",
+                "check_in": "2026-11-12",
+                "check_out": "2026-11-14",
+            },
+        )
+        rid = booked.json["reservation_id"]
+        self.client.put(
+            f"/reservations/{rid}/special-request",
+            json={"specialRequest": "late checkout", "basedOn": {}},
+        )
+        response = self.client.put(
+            f"/reservations/{rid}/special-request",
+            json={"specialRequest": "extra bed", "basedOn": {"B": 1}},
+        )
+        self.assertEqual(409, response.status_code)
+        self.assertEqual("EditClash", response.json["title"])
+
+    def test_booking_in_progress_returns_retry_after(self) -> None:
+        app, store, _ = new_app()
+        client = app.test_client()
+        booked = client.post(
+            "/reservations",
+            json={
+                "guest": {"name": "Nora", "email": "nora@example.com"},
+                "room_number": "R8",
+                "check_in": "2026-11-20",
+                "check_out": "2026-11-22",
+            },
+        )
+        rid = booked.json["reservation_id"]
+        for row in store._rows:
+            if row.id == rid:
+                from hotel_booking.reservations import ReservationStatus
+                row.status = ReservationStatus.PENDING
+        response = client.put(
+            f"/reservations/{rid}/special-request",
+            json={"specialRequest": "late checkout", "basedOn": {}},
+        )
+        self.assertEqual(409, response.status_code)
+        self.assertEqual("1", response.headers.get("Retry-After"))
+
     def test_room_search_returns_200(self) -> None:
         first_page = self.client.get(
             "/rooms/availability?checkIn=2026-11-12&checkOut=2026-11-14&limit=1"
@@ -170,7 +256,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(200, openapi.status_code)
         self.assertIn("  /rooms/availability:", spec)
         self.assertNotIn("  /rooms:", spec)
-        self.assertIn("version: 1.5.0", spec)
+        self.assertIn("version: 1.6.0", spec)
         self.assertIn("name: Idempotency-Key", spec)
         self.assertIn('"422":', spec)
         for field in (

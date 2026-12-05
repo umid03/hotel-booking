@@ -8,6 +8,7 @@ from typing import Protocol
 class Room:
     number: str
     type: str
+    in_service: bool = True
 
 
 class RoomCatalog(Protocol):
