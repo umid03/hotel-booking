@@ -3,24 +3,31 @@
 Python/Flask hotel booking API backed by PostgreSQL, with Redis caching for room
 availability searches. PostgreSQL is the source of truth for reservations and
 rejects overlapping confirmed bookings.
+The hotel database is paired with a read replica, and deposits are coordinated
+with a separate payments database by PostgreSQL two-phase commit.
 Confirmation emails are handed to a bounded in-process queue so a slow sender
 does not hold the booking request open. A full queue can reject an email while
 the reservation itself still succeeds; inspect these outcomes through `/stats`.
 
 ## Run on Windows
 
-From the project folder:
+Install Python 3 and Docker Desktop, and make sure Docker Desktop is running.
+From the project folder, run:
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-docker compose up -d
-.\.venv\Scripts\python.exe -m unittest -v
-.\.venv\Scripts\python.exe main.py
+.\run.bat
 ```
 
-The API listens at `http://127.0.0.1:5080`. The root path `/` is not a web page;
-use the API routes below.
+On the first run, the script creates `.venv` and installs Python dependencies,
+starts PostgreSQL and Redis with Docker Compose, waits until they are ready, and
+then starts the API. The API listens at `http://127.0.0.1:5080`. The root path
+`/` is not a web page; use the API routes below.
+
+Docker starts the hotel database on `5432`, its read replica on `5433`, the
+payments database on `5434`, and Redis on `6379`.
+
+Press `Ctrl+C` to stop the API. To stop the Docker services while preserving
+database data, run `.\run.bat stop`.
 
 To run the checks without starting the API:
 
@@ -33,6 +40,7 @@ To run the checks without starting the API:
 
 - `GET /rooms/availability?checkIn=2026-11-12&checkOut=2026-11-14`
 - `POST /reservations`
+- `GET /reservations/{reservation_id}`
 - `DELETE /reservations/{reservation_id}`
 - `GET /stats`
 - `GET /openapi.yaml`
