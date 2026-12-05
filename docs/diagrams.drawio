@@ -1,0 +1,34 @@
+<mxfile host="app.diagrams.net" version="24.7.17" type="device">
+  <diagram id="context-map" name="Context map">
+    <mxGraphModel dx="1000" dy="650" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1000" pageHeight="650" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="rooms" value="Rooms" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=18;" vertex="1" parent="1">
+          <mxGeometry x="400" y="50" width="200" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="reservations" value="Reservations" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=18;" vertex="1" parent="1">
+          <mxGeometry x="60" y="270" width="220" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="payments" value="Payments" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=18;" vertex="1" parent="1">
+          <mxGeometry x="390" y="510" width="220" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="notifications" value="Notifications" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontSize=18;" vertex="1" parent="1">
+          <mxGeometry x="720" y="270" width="220" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="reservations-rooms" value="Query: IsRoomInService(roomId, stay) -&gt; inService" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;labelBackgroundColor=#ffffff;" edge="1" parent="1" source="reservations" target="rooms">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="payments-rooms" value="Query: GetNightlyRate(roomId) -&gt; ratePerNight" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;labelBackgroundColor=#ffffff;" edge="1" parent="1" source="payments" target="rooms">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="reservations-payments" value="Events: ReservationAccepted, ReservationCancelled" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;dashed=1;dashPattern=8 4;endArrow=block;endFill=1;labelBackgroundColor=#ffffff;" edge="1" parent="1" source="reservations" target="payments">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="reservations-notifications" value="Events: ReservationAccepted, ReservationCancelled" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;dashed=1;dashPattern=8 4;endArrow=block;endFill=1;labelBackgroundColor=#ffffff;" edge="1" parent="1" source="reservations" target="notifications">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>
