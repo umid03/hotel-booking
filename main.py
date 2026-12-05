@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
 from hotel_booking.notifications.internal import (
     EmailNotificationSender,
@@ -86,6 +86,7 @@ def run_web() -> None:
     from psycopg.rows import dict_row
 
     from hotel_booking.api import CountingReservationStore, RequestServices, Stats, create_app
+    from hotel_booking.api_reads import ReadAnswer, ReadFrom, ReadYourWrites
     from hotel_booking.api_cache import AvailabilityCache, RedisKeyValueStore
     from hotel_booking.reservations.internal import (
         PostgresIdempotencyStore,
@@ -97,6 +98,10 @@ def run_web() -> None:
     database_url = os.environ.get(
         "DATABASE_URL",
         "postgresql://hotel_booking:hotel_booking_dev@localhost:5432/hotel_booking",
+    )
+    replica_url = os.environ.get(
+        "HOTEL_REPLICA_URL",
+        "postgresql://hotel_booking:hotel_booking_dev@localhost:5433/hotel_booking",
     )
     catalog = PostgresRoomCatalog(database_url)
     rooms = catalog.all()
@@ -133,9 +138,44 @@ def run_web() -> None:
         capacity=int(os.environ.get("HOTEL_QUEUE_CAPACITY", "10")),
         workers=int(os.environ.get("HOTEL_WORKERS", "1")),
     )
+    own_writes = ReadYourWrites(
+        lambda: datetime.now(timezone.utc),
+        timedelta(seconds=int(os.environ.get("HOTEL_READ_YOUR_WRITES_SECONDS", "5"))),
+    )
+
+    def read_on(database: str, work):
+        with psycopg.connect(database, row_factory=dict_row, connect_timeout=2) as connection:
+            store = CountingReservationStore(
+                PostgresReservationStore(database, connection),
+                stats,
+            )
+            service = BookingService(rooms, store, EmailNotificationSender())
+            return work(service)
+
+    def reads(wanted: ReadFrom, work):
+        if wanted == ReadFrom.REPLICA:
+            try:
+                result = read_on(replica_url, work)
+                return ReadAnswer(result, ReadFrom.REPLICA)
+            except psycopg.OperationalError as error:
+                print(
+                    f"The replica did not answer ({' '.join(str(error).split())}); reading from the primary.",
+                    flush=True,
+                )
+        result = read_on(database_url, work)
+        return ReadAnswer(result, ReadFrom.PRIMARY)
+
     print(f"Serving at http://localhost:{port}", flush=True)
     try:
-        create_app(rooms, unit_of_work, stats, cache, notifications.counts).run(
+        create_app(
+            rooms,
+            unit_of_work,
+            stats,
+            cache,
+            notifications.counts,
+            reads,
+            own_writes,
+        ).run(
             host="127.0.0.1",
             port=port,
             debug=False,

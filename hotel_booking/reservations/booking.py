@@ -48,6 +48,9 @@ class BookingService:
     def find_free_rooms(self, stay: DateRange) -> list[Room]:
         return [room for room in self.rooms if not self.store.has_overlap(room, stay)]
 
+    def find_reservation(self, reservation_id: str) -> Reservation | None:
+        return self.store.find(reservation_id)
+
     def reserve(self, guest: Guest, room: Room, stay: DateRange) -> BookingResult:
         if not stay.is_valid():
             return BookingResult("InvalidDates")

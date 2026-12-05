@@ -64,3 +64,5 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
     reservation_id TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+SELECT pg_create_physical_replication_slot('replica');

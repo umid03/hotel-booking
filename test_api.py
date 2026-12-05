@@ -2,14 +2,20 @@ import unittest
 import threading
 import time
 from contextlib import contextmanager
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from typing import Callable
 
-from flask import Flask
+from flask import Flask, Response, jsonify
 from flask.testing import FlaskClient
 
 from hotel_booking.api import CountingReservationStore, RequestServices, Stats, create_app
 from hotel_booking.api_cache import AvailabilityCache
+from hotel_booking.api_reads import (
+    READ_FROM_HEADER,
+    ReadAnswer,
+    ReadFrom,
+    ReadYourWrites,
+)
 from hotel_booking.api_retry import with_backoff
 from hotel_booking.notifications import Confirmation, NotificationCounts
 from hotel_booking.notifications.internal import (
@@ -56,9 +62,12 @@ def new_app(
     store: InMemoryReservationStore | None = None,
     slow_step_seconds: float = 0,
     notification_counts: Callable[[], NotificationCounts] | None = None,
+    replica_is_behind: bool = False,
+    clock=None,
 ) -> tuple[Flask, InMemoryReservationStore, Stats]:
     stats = Stats()
     store = store or InMemoryReservationStore()
+    replica = InMemoryReservationStore() if replica_is_behind else store
     idempotency = InMemoryIdempotencyStore()
 
     @contextmanager
@@ -74,16 +83,60 @@ def new_app(
         )
 
     cache = AvailabilityCache(InMemoryKeyValueStore())
+    own_writes = ReadYourWrites(
+        clock or (lambda: datetime.now(timezone.utc)),
+        timedelta(seconds=5),
+    )
+
+    def reads(wanted: ReadFrom, work: Callable[[BookingService], object]) -> ReadAnswer:
+        source = store if wanted == ReadFrom.PRIMARY else replica
+        service = BookingService(
+            [R7, R8],
+            CountingReservationStore(source, stats),
+            EmailNotificationSender(),
+            slow_step_seconds=slow_step_seconds,
+        )
+        result = work(service)
+        if not isinstance(result, Response):
+            result = Flask(__name__).make_response(jsonify(result))
+        return ReadAnswer(result, wanted)
+
     if notification_counts is None:
-        app = create_app([R7, R8], unit_of_work, stats, cache)
+        app = create_app([R7, R8], unit_of_work, stats, cache, None, reads, own_writes)
     else:
-        app = create_app([R7, R8], unit_of_work, stats, cache, notification_counts)
+        app = create_app(
+            [R7, R8],
+            unit_of_work,
+            stats,
+            cache,
+            notification_counts,
+            reads,
+            own_writes,
+        )
     return app, store, stats
 
 
 def new_client() -> tuple[FlaskClient, Stats]:
     app, _, stats = new_app()
     return app.test_client(), stats
+
+
+class TestClock:
+    def __init__(self) -> None:
+        self.now = datetime(2026, 11, 12, 9, 0, tzinfo=timezone.utc)
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+def read(client: FlaskClient, path: str, after=None):
+    cookie = after.headers.get("Set-Cookie") if after is not None else None
+    headers = {"Cookie": cookie.split(";")[0]} if cookie else {}
+    return client.get(path, headers=headers)
+
+
+def answered_by(response: Response) -> str:
+    return response.headers[READ_FROM_HEADER]
 
 
 class ApiTests(unittest.TestCase):
@@ -114,7 +167,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(200, openapi.status_code)
         self.assertIn("  /rooms/availability:", spec)
         self.assertNotIn("  /rooms:", spec)
-        self.assertIn("version: 1.3.0", spec)
+        self.assertIn("version: 1.4.0", spec)
         self.assertIn("name: Idempotency-Key", spec)
         self.assertIn('"422":', spec)
         for field in (
@@ -184,6 +237,84 @@ class ApiTests(unittest.TestCase):
 
         self.assertEqual(204, cancelled.status_code)
         self.assertEqual(404, missing.status_code)
+
+    def test_a_booking_can_be_read_back(self) -> None:
+        app, _, _ = new_app()
+        client = app.test_client(use_cookies=False)
+        posted = client.post(
+            "/reservations",
+            json={
+                "guest": {"name": "Maya", "email": "maya@example.com"},
+                "room_number": "R7",
+                "check_in": "2026-11-12",
+                "check_out": "2026-11-14",
+            },
+        )
+
+        page = client.get("/reservations/R101")
+        missing = client.get("/reservations/R999")
+
+        self.assertEqual(201, posted.status_code)
+        self.assertEqual(200, page.status_code)
+        self.assertEqual(404, missing.status_code)
+
+    def test_a_guest_sees_her_own_booking_while_the_replica_is_behind(self) -> None:
+        app, _, _ = new_app(replica_is_behind=True)
+        client = app.test_client(use_cookies=False)
+        booked = client.post(
+            "/reservations",
+            json={
+                "guest": {"name": "Maya", "email": "maya@example.com"},
+                "room_number": "R7",
+                "check_in": "2026-11-12",
+                "check_out": "2026-11-14",
+            },
+        )
+
+        page = read(client, "/reservations/R101", after=booked)
+
+        self.assertEqual(200, page.status_code)
+        self.assertEqual("primary", answered_by(page))
+
+    def test_someone_who_has_not_written_reads_the_replica(self) -> None:
+        app, _, _ = new_app(replica_is_behind=True)
+        client = app.test_client(use_cookies=False)
+        client.post(
+            "/reservations",
+            json={
+                "guest": {"name": "Maya", "email": "maya@example.com"},
+                "room_number": "R7",
+                "check_in": "2026-11-12",
+                "check_out": "2026-11-14",
+            },
+        )
+
+        page = read(client, "/reservations/R101")
+
+        self.assertEqual(404, page.status_code)
+        self.assertEqual("replica", answered_by(page))
+
+    def test_her_reads_go_back_to_the_replica_when_the_window_ends(self) -> None:
+        clock = TestClock()
+        app, _, _ = new_app(replica_is_behind=True, clock=clock)
+        client = app.test_client(use_cookies=False)
+        booked = client.post(
+            "/reservations",
+            json={
+                "guest": {"name": "Maya", "email": "maya@example.com"},
+                "room_number": "R7",
+                "check_in": "2026-11-12",
+                "check_out": "2026-11-14",
+            },
+        )
+
+        clock.now += timedelta(seconds=4.9)
+        page = read(client, "/reservations/R101", after=booked)
+        self.assertEqual("primary", answered_by(page))
+
+        clock.now += timedelta(seconds=0.2)
+        page = read(client, "/reservations/R101", after=booked)
+        self.assertEqual("replica", answered_by(page))
 
     def test_stats_count_searches_and_store_queries(self) -> None:
         app, _, _ = new_app(

@@ -5,3 +5,4 @@ __pycache__/
 *.dtmp
 .env
 .env.*
+docs/cookies.txt

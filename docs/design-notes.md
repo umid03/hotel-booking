@@ -307,3 +307,16 @@ O'lchovlar `docs/queue-trace.md` da, qaror `docs/adr-004-notification-concurrenc
   bazada qoldi.
 - `idempotency_keys` dagi yozuvlar avtomatik eskirmaydi va cleanup job mavjud emas;
   ADR-005 bu cheklovni ochiq qayd etadi.
+
+# P12 design notes
+
+- Yangilash 404 berdi, chunki bron primaryda commit bo'lgan, lekin sahifani replika
+  berdi va u o'zgarishni hali qo'llamagan edi. Replika lagicha o'quv so'rovini
+  uzaytiradigan pauza bu 404 holatini yaqqol ko'rsatdi.
+- `hotel-wrote-at` cookie yozuvdan keyin 5 soniya o'z o'qishlarini primaryga
+  yo'naltirdi. Replika orqada turganda cookie yozgan mijoz 200 oldi, cookie yo'q
+  mijoz esa 404 oldi.
+- Uch live yangilash tekshiruvida replay pauza qilinganda: cookie bilan
+  `R102` 200 va `Hotel-Read-From: primary` oldi; cookie siz shu bronni 404 va
+  `Hotel-Read-From: replica` oldi; 6 soniyadan keyin cookie ham 404 va replica
+  oldi.

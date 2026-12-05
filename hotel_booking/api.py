@@ -4,11 +4,11 @@ import hashlib
 import json
 import threading
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, ContextManager
 
-from flask import Flask, Response, jsonify, request, send_file
+from flask import Flask, Response, jsonify, make_response, request, send_file
 from werkzeug.exceptions import BadRequest, UnsupportedMediaType
 
 from hotel_booking.api_cache import AvailabilityCache
@@ -22,6 +22,7 @@ from hotel_booking.reservations import (
     ReservationStore,
 )
 from hotel_booking.rooms import Room
+from hotel_booking.api_reads import READ_FROM_HEADER, ReadAnswer, ReadFrom, ReadYourWrites, answered
 
 
 @dataclass(frozen=True)
@@ -130,9 +131,22 @@ def create_app(
     stats: Stats | None = None,
     cache: AvailabilityCache | None = None,
     notification_counts: Callable[[], NotificationCounts] | None = None,
+    reads: Callable[[ReadFrom, Callable[[BookingService], object]], ReadAnswer] | None = None,
+    own_writes: ReadYourWrites | None = None,
 ) -> Flask:
     app = Flask(__name__)
     stats = stats or Stats()
+    if reads is None:
+        def reads(wanted: ReadFrom, work: Callable[[BookingService], object]) -> ReadAnswer:
+            with unit_of_work() as services:
+                result = work(services.booking)
+                response = result if isinstance(result, Response) else make_response(jsonify(result))
+                return ReadAnswer(response, wanted)
+    if own_writes is None:
+        own_writes = ReadYourWrites(
+            lambda: datetime.now(timezone.utc),
+            timedelta(seconds=0),
+        )
     openapi_file = Path(__file__).resolve().parent.parent / "docs" / "openapi.yaml"
 
     @app.get("/openapi.yaml")
@@ -154,6 +168,7 @@ def create_app(
 
     @app.get("/rooms/availability")
     def search_rooms():
+        read_answer: ReadAnswer | None = None
         stay = _parse_stay(
             request.args.get("checkIn"),
             request.args.get("checkOut"),
@@ -182,8 +197,17 @@ def create_app(
         if cached_rooms is None:
             if search_cache is not None:
                 stats.add("cacheMisses")
-            with unit_of_work() as services:
-                available = services.booking.find_free_rooms(stay)
+            def find_available(service: BookingService) -> Response:
+                found = service.find_free_rooms(stay)
+                found.sort(key=lambda room: room.number)
+                return jsonify([{"number": room.number, "type": room.type} for room in found])
+
+            read_answer = reads(own_writes.choose(request), find_available)
+            available = [
+                Room(room["number"], room["type"])
+                for room in read_answer.result.get_json()
+            ]
+            answered(read_answer)
             available.sort(key=lambda room: room.number)
             if search_cache is not None:
                 search_cache.set(
@@ -198,12 +222,15 @@ def create_app(
             available = [room for room in available if room.number > after]
         page = available[:limit]
         next_after = page[-1].number if len(available) > limit else None
-        return jsonify(
+        response = jsonify(
             rooms=[{"number": room.number, "type": room.type} for room in page],
             limit=limit,
             after=after,
             next_after=next_after,
         )
+        if read_answer is not None:
+            response.headers[READ_FROM_HEADER] = read_answer.read_from.value
+        return response
 
     @app.post("/reservations")
     def create_reservation():
@@ -294,7 +321,34 @@ def create_app(
             cache.invalidate()
 
         response.status_code = 201
+        if new_booking:
+            own_writes.remember(response)
         return response
+
+    @app.get("/reservations/<reservation_id>")
+    def read_reservation(reservation_id: str):
+        def find(service: BookingService) -> Response:
+            found = service.find_reservation(reservation_id)
+            if found is None:
+                response = jsonify(
+                    type="about:blank",
+                    title="NotFound",
+                    status=404,
+                    detail=f"There is no reservation {reservation_id}.",
+                )
+                response.status_code = 404
+                response.mimetype = "application/problem+json"
+                return response
+            response = jsonify(
+                id=found.id,
+                room=found.room.number,
+                checkIn=found.stay.check_in.isoformat(),
+                checkOut=found.stay.check_out.isoformat(),
+                status=found.status.value,
+            )
+            return response
+
+        return answered(reads(own_writes.choose(request), find))
 
     @app.delete("/reservations/<reservation_id>")
     def cancel_reservation(reservation_id: str):
@@ -304,6 +358,8 @@ def create_app(
             return jsonify(error="Reservation not found or already cancelled."), 404
         if cache is not None:
             cache.invalidate()
-        return "", 204
+        response = make_response("", 204)
+        own_writes.remember(response)
+        return response
 
     return app
