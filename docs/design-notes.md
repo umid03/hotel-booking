@@ -110,7 +110,60 @@ dizaynda mavjud, kechikish uni faqat ko'rsatdi.
 
 Bir so'rovli test buni topmaydi, chunki xato faqat ikki so'rov bir vaqtda
 kelganda chiqadi. Tuzatish keyingi mashg'ulotlarda (P09) qilinadi.
-# P06 design notes
+## P04 refactoring and SOLID
+
+## Step 1 · Refactoring and behavior lock
+
+Refactoring is a code structure change that preserves observable behavior.
+Before changing structure, the P03 behaviors were covered by tests: search,
+booking, overlap rejection, cancellation, view, date validation and the
+same-room/same-night rule. The in-memory P03 race was reproduced and the
+original result, "Double booking!", was retained while the module structure
+changed. The P04 result was that the public behavior stayed the same even though
+the implementation moved into classes and packages.
+
+### What our code breaks
+
+The original P03 design had one large `BookingService` that knew about rooms,
+booking state, storage and notifications. This broke the separation of concerns:
+
+- **Single Responsibility:** booking orchestration, storage and notification
+  delivery were one responsibility graph.
+- **Open/Closed:** adding a sender or store required changing existing service
+  code.
+- **Liskov Substitution:** no interfaces existed, so alternative implementations
+  could not be substituted safely.
+- **Interface Segregation:** clients would have been forced to depend on the
+  whole service even if they needed one operation.
+- **Dependency Inversion:** business logic depended on concrete implementation
+  details rather than abstractions.
+
+### Target design
+
+The P04 package separates domain data and booking orchestration from storage and
+notification interfaces:
+
+- `reservations/domain.py`: `Room`, `Guest`, `DateRange`, `Reservation` and
+  reservation status.
+- `reservations/booking.py`: `BookingService` orchestration.
+- `reservations/internal.py`: in-memory implementation.
+- `rooms/catalog.py` and `rooms/internal.py`: room catalog contract and memory
+  implementation.
+- `notifications/internal.py`: email and SMS senders.
+- `hotel_booking/notifications/broker.py`: notification contract infrastructure.
+
+### Proof that behavior did not change
+
+- The P04 unit suite contains 8 booking-domain tests and is green.
+- R1–R5 remain demonstrated through search, acceptance, overlap rejection,
+  cancellation and read-back behavior.
+- R6 adds a failed-notification result without changing the accepted reservation
+  or returning a failed booking.
+- `SmsNotificationSender` implements the same notification contract as email.
+  `BookingService` depends on `NotificationSender`, not an SMS or email class,
+  so a sender can change without changing booking logic.
+
+## P06 design notes
 ## Modules
 
 | Modul | Ochiq shartnoma (boshqalar ishlatishi mumkin) | Ichki kod (faqat modul, main va testlar) |
