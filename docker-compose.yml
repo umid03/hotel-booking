@@ -1,0 +1,99 @@
+# The hotel booking app's primary, replica and cache.
+services:
+  db:
+    image: postgres:18
+    command: postgres -c hba_file=/etc/postgresql/pg_hba.conf -c max_slot_wal_keep_size=1GB -c max_prepared_transactions=10
+    environment:
+      POSTGRES_DB: hotel_booking
+      POSTGRES_USER: hotel_booking
+      POSTGRES_PASSWORD: hotel_booking_dev
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql
+      - ./db/init.sql:/docker-entrypoint-initdb.d/001-init.sql:ro
+      - ./db/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hotel_booking -d hotel_booking"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  broker:
+    image: redis:8
+    command: redis-server --appendonly yes --appendfsync always
+    ports:
+      - "6380:6379"
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - broker-data:/data
+
+  replica:
+    image: postgres:18
+    user: postgres
+    environment:
+      PGPASSWORD: hotel_booking_dev
+    command:
+      - bash
+      - -c
+      - |
+        if [ ! -s "$$PGDATA/PG_VERSION" ]; then
+          until pg_basebackup -h db -U hotel_booking -D "$$PGDATA" -R -X stream -S replica --checkpoint=fast; do
+            echo "waiting for db..."
+            rm -rf "$$PGDATA"
+            sleep 1
+          done
+        fi
+        exec postgres -c max_prepared_transactions=10
+    ports:
+      - "5433:5432"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hotel_booking -d hotel_booking"]
+      interval: 1s
+      retries: 120
+    volumes:
+      - replica_data:/var/lib/postgresql
+
+  payments:
+    image: postgres:18
+    command: postgres -c max_prepared_transactions=10
+    environment:
+      POSTGRES_DB: payments
+      POSTGRES_USER: hotel_booking
+      POSTGRES_PASSWORD: hotel_booking_dev
+    ports:
+      - "5434:5432"
+    volumes:
+      - payments_data:/var/lib/postgresql
+      - ./db/payments.sql:/docker-entrypoint-initdb.d/payments.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hotel_booking -d payments"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  cache:
+    image: redis:8
+    ports:
+      - "6379:6379" # P08: disposable copies of availability results
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+volumes:
+  postgres_data:
+  replica_data:
+  payments_data:
+  broker-data:

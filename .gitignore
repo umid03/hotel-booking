@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+*.py[cod]
+.import_linter_cache/
+*.dtmp
+.env
+.env.*
+docs/cookies.txt
